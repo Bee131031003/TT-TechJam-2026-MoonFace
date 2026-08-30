@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import argparse
 import json
 import random
@@ -9,7 +10,12 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 
-from starter.agent import Agent
+#Fix for if cannot find starter.agent
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from starter.agent import Agent as Agent
 
 
 MAX_TURNS = 10
