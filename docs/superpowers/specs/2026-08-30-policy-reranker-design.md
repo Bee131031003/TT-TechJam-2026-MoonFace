@@ -23,7 +23,7 @@ Any unknown mode is normalized to `uncertain`. `boundary` is an evaluator scenar
 
 ## Inputs and Compatibility
 
-The reranker consumes only normalized `RerankIntent`, `ScoredCandidate` objects, `ScoringConfig`, and a new `PolicyConfig`. It does not parse conversation text to discover hard constraints. Temporary `intent_from_message` behavior remains an adapter for existing tests and is not a dependency of policy scoring.
+The reranker consumes only normalized `RerankIntent`, `ScoredCandidate` objects, `ScoringConfig`, and a new `PolicyConfig`. The normalized intent field is named `hard_constraints`; Person 3 must not create an alias or adapter under another name. The conflicting field in the current local dataclass must be renamed to the agreed `hard_constraints` name when this policy is implemented. The reranker does not parse conversation text to discover hard constraints. Temporary `intent_from_message` behavior remains an adapter for existing tests and is not a dependency of policy scoring.
 
 `PolicyConfig` is a separate frozen dataclass with these V1 defaults:
 
@@ -34,8 +34,8 @@ The reranker consumes only normalized `RerankIntent`, `ScoredCandidate` objects,
 | `protected_prefix` | `3` |
 | `rerank_pool_size` | `20` |
 | `near_tie_threshold` | `0.05` |
-| `top10_boundary` | `10` |
-| `top10_min_redundancy_gain` | `0.10` |
+| `promotion_boundary` | `10` |
+| `promotion_min_redundancy_gain` | `0.10` |
 | `title_similarity_weight` | `0.40` |
 | `category_similarity_weight` | `0.30` |
 | `feature_similarity_weight` | `0.20` |
@@ -47,15 +47,57 @@ The reranker consumes only normalized `RerankIntent`, `ScoredCandidate` objects,
 
 ## Reliable Hard-Constraint Guard
 
-Only normalized entries in `RerankIntent.requirements` are authoritative hard constraints in V1. Query text, `positive_terms`, and values inferred by the temporary parser do not become hard constraints. This convention lets Person 1 supply reliable structured state later without creating a parser dependency in Person 3 code.
+Only normalized entries in `RerankIntent.hard_constraints`, shaped as `Mapping[str, Sequence[str]]`, are authoritative hard constraints in V1. Query text, `positive_terms`, and values inferred by the temporary parser do not become hard constraints. This convention lets Person 1 supply reliable structured state without creating a parser dependency in Person 3 code.
 
-Each requirement key maps to one or more acceptable normalized values. Values for the same key are alternatives; different keys are cumulative requirements. Candidate metadata is normalized into tokens from title, categories, features, details, description, and store. A requirement is satisfied when all tokens of at least one acceptable value are present in that metadata. Otherwise it contributes one violation.
+Each hard-constraint key maps to one or more acceptable normalized values. Values within one key use OR semantics, while different keys use AND semantics:
 
-The guard compares violation counts rather than filtering products from the result:
+```text
+{"color": ["black", "navy"], "feature": ["waterproof"]}
+= (color is black OR navy) AND (feature is waterproof)
+```
 
-- Diversity must never promote a candidate with more known violations over a comparable candidate with fewer violations.
-- Buying mode forms the same near-tie relevance bands used by browsing, orders lower-violation candidates first only within each band, and retains stable base relevance order within the same violation count. It never moves candidates across relevance bands.
-- Browsing mode partitions each relevance band by violation count before applying MMR, so MMR cannot cross a constraint-quality partition.
+This V1 mapping cannot express two independently mandatory values for the same key. Person 1 must not encode `feature=["waterproof", "insulated"]` when both are required, because Person 3 will interpret that list as OR. Extending the shared constraint representation for repeated cumulative clauses is outside this implementation's scope.
+
+Constraint evaluation is isolated behind:
+
+```python
+evaluate_hard_constraint(
+    constraint_key: str,
+    acceptable_values: Sequence[str],
+    candidate: Candidate,
+) -> ConstraintState
+```
+
+`ConstraintState` has three internal outcomes:
+
+- `SATISFIED`: attribute-aware candidate metadata matches at least one acceptable value.
+- `UNKNOWN`: the candidate lacks reliable metadata for the attribute and no fallback text proves a match.
+- `VIOLATED`: reliable attribute-specific metadata is present and contradicts every acceptable value.
+
+Evaluation precedence is deterministic: when primary evidence exists, a matching acceptable value is `SATISFIED` and no match is `VIOLATED`; fallback evidence is ignored. When primary evidence is absent, a fallback match is `SATISFIED` and no fallback match is `UNKNOWN`.
+
+Missing information is never a violation. Attribute-aware primary evidence determines whether a contradiction is reliable; fallback text may prove satisfaction but its absence cannot prove violation. V1 routes evidence as follows:
+
+| Constraint key | Primary evidence capable of contradiction | Fallback evidence capable only of satisfaction |
+|---|---|---|
+| `brand` | `store`; brand/manufacturer entries in `details` | `title` |
+| `color` | color entries in `details` | `title`, `features` |
+| `material` | material/fabric entries in `details` | `features`, `title` |
+| `category` | `categories` | `title` |
+| `size` | size entries in `details` | `title`, `features` |
+| `feature` | matching feature entries in `details` | `features`, `description` |
+| `use_case` | use-case/activity entries in `details` | `categories`, `title`, `features`, `description` |
+| unknown key | a same-name entry in `details` | `title`, `categories`, `features`, `description`, `store` |
+
+Matching is performed within one routed field at a time, so tokens from unrelated fields cannot combine into false matches such as color `black` plus description `diamond pattern` satisfying brand `Black Diamond`. All tokens of one acceptable value must be present in the same routed field value.
+
+Each candidate receives a constraint-quality tuple of `(violated_count, unknown_count)`, ordered ascending. This produces `satisfied > unknown > violated` without turning absent metadata into a strong negative decision.
+
+The guard compares constraint-quality tuples rather than filtering products from the result:
+
+- Diversity must never promote a candidate with worse constraint quality over a comparable candidate with better constraint quality.
+- Buying mode forms the same near-tie relevance bands used by browsing, orders candidates by constraint quality only within each band, and retains stable base relevance order within the same quality partition. It never moves candidates across relevance bands.
+- Browsing mode partitions each relevance band by constraint quality before applying MMR, so MMR cannot cross a constraint-quality partition.
 - Uncertain mode remains pure relevance order in V1.
 
 Budget and exclusions remain pointwise scorer signals until their source can be explicitly guaranteed as reliable structured state. The policy layer must not guess source reliability.
@@ -74,7 +116,7 @@ The first `protected_prefix` candidates are copied unchanged into the final list
 
 The remainder of the reranking pool is divided greedily in base order. A band begins with its highest-relevance candidate and includes following candidates while the difference between the band leader's normalized relevance and their normalized relevance is at most `near_tie_threshold`. Candidates never move across bands.
 
-Within each band, candidates are first partitioned by reliable hard-constraint violation count. Lower-violation partitions are selected before higher-violation partitions. MMR operates only within one such partition at a time.
+Within each band, candidates are first partitioned by `(violated_count, unknown_count)`. Better-quality partitions are selected before worse-quality partitions. MMR operates only within one such partition at a time.
 
 ### Constraint-aware metadata similarity
 
@@ -88,7 +130,7 @@ similarity(a, b) =
   + 0.10 * store_jaccard
 ```
 
-Before similarity is calculated, tokens belonging to authoritative hard-constraint values are removed from both products' field representations. No other query tokens are removed. This prevents fixed requirements from masquerading as undesirable redundancy while retaining meaningful variation from soft and non-fixed terms.
+Before similarity is calculated, tokens belonging to authoritative hard-constraint values are removed from both products' field representations. No other query tokens are removed. This prevents fixed constraints from masquerading as undesirable redundancy while retaining meaningful variation from soft and non-fixed terms.
 
 Empty-versus-empty field sets have Jaccard similarity `0.0`. Configured similarity weights are normalized by their positive sum, allowing a field such as store to be disabled with weight `0.0`. If every weight is non-positive, total product similarity is `0.0`.
 
@@ -111,11 +153,20 @@ The candidate with greatest MMR utility is selected next. Ties retain base order
 
 ### Top-10 entry guard
 
-A product whose base rank is numerically greater than `top10_boundary` may enter the final top 10 only when all three conditions hold against the base-top-10 product it would displace:
+A product whose base rank is numerically greater than `promotion_boundary` may enter the protected output region only when all three conditions hold against the base-region product it would displace. The competition default of `10` makes that region the top 10:
 
 1. their normalized relevance difference is no greater than `near_tie_threshold`,
-2. the promoted product has no additional hard-constraint violations, and
-3. its maximum similarity at selection is at least `top10_min_redundancy_gain` lower than the displaced product's corresponding similarity.
+2. the promoted product has equal or better constraint quality, and
+3. the following redundancy gain is at least `promotion_min_redundancy_gain`:
+
+```text
+boundary_context = protected prefix + candidates finalized before the boundary slot
+promoted_redundancy = max_similarity(promoted_candidate, boundary_context)
+displaced_redundancy = max_similarity(displaced_candidate, boundary_context)
+redundancy_gain = displaced_redundancy - promoted_redundancy
+```
+
+The same `boundary_context` is used for both candidates. If it is empty, both redundancies and the gain are `0.0`.
 
 After greedy selection, boundary-crossing promotions that fail any condition are reverted while preserving the relative policy order of all unaffected candidates.
 
@@ -128,12 +179,17 @@ Because greedy MMR produces a selection sequence rather than a globally comparab
 - `mmr_selection_utility`
 - `selected_at_step`
 - `hard_constraint_violations`
+- `hard_constraint_unknowns`
+- `normalized_relevance`
+- `normalized_score_min`
+- `normalized_score_max`
+- `normalized_score_range`
 - `policy_band_index`
 - `policy_band_size`
 - `policy_band_count`
 - `policy_swap_count`
 
-For relevance-only candidates, selection diagnostics are neutral and `selected_at_step` follows base order. Pool-level diagnostics such as total band and swap counts are repeated on each result because the existing shared result shape has no separate list-diagnostics object.
+For relevance-only candidates, selection diagnostics are neutral and `selected_at_step` follows base order. `policy_swap_count` is the number of candidates in the reranking pool whose final rank differs from their base rank. Pool-level diagnostics such as normalized score range, total band count, band sizes through each candidate's `policy_band_size`, and swap count are repeated on each result because the existing shared result shape has no separate list-diagnostics object.
 
 ## Error Handling and Determinism
 
@@ -156,7 +212,10 @@ Tests in `tests/test_reranker.py` will cover:
 - diversity promotion within a near-tied browsing band;
 - protected and earlier selections contributing to redundancy;
 - constraint-aware similarity removing only authoritative fixed values;
-- hard-constraint guards preventing diversity from promoting a worse violation count;
+- hard-constraint guards preventing diversity from promoting worse constraint quality;
+- missing attribute metadata producing `UNKNOWN` rather than `VIOLATED`;
+- attribute-aware matching preventing cross-field false positives;
+- OR semantics within a hard-constraint value list and AND semantics across keys;
 - no hard guard arising from the temporary message parser;
 - Top-10 entry guard acceptance and rejection paths;
 - deterministic ties, complete-pool output, non-mutation, and policy diagnostics;
