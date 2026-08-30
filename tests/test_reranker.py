@@ -562,6 +562,173 @@ class PolicyRerankerTest(unittest.TestCase):
         self.assertEqual(intent.hard_constraints, {})
         self.assertEqual([item.candidate.parent_asin for item in ranked], ["RED", "BLACK"])
 
+    def test_similarity_v1_removes_fixed_constraint_tokens_globally(self) -> None:
+        self.assertTrue(hasattr(reranker_module, "_product_similarity"))
+        first = candidate("A", 1, title="black shoes alpha")
+        second = candidate("B", 2, title="black shoes beta")
+        title_only = PolicyConfig(
+            title_similarity_weight=1.0,
+            category_similarity_weight=0.0,
+            feature_similarity_weight=0.0,
+            store_similarity_weight=0.0,
+        )
+
+        unconstrained = reranker_module._product_similarity(
+            first,
+            second,
+            RerankIntent(query=""),
+            title_only,
+        )
+        constrained = reranker_module._product_similarity(
+            first,
+            second,
+            RerankIntent(query="", hard_constraints={"color": ["black"]}),
+            title_only,
+        )
+
+        self.assertAlmostEqual(unconstrained, 0.5)
+        # V1 removes "black" from every similarity field. This is intentionally
+        # testable even though another semantic use of that token may be lost.
+        self.assertAlmostEqual(constrained, 1.0 / 3.0)
+
+    def test_similarity_renormalizes_positive_field_weights(self) -> None:
+        self.assertTrue(hasattr(reranker_module, "_product_similarity"))
+        first = candidate("A", 1, title="same", store="One")
+        second = candidate("B", 2, title="same", store="Two")
+        config = PolicyConfig(
+            title_similarity_weight=0.4,
+            category_similarity_weight=0.0,
+            feature_similarity_weight=0.0,
+            store_similarity_weight=0.0,
+        )
+
+        self.assertEqual(
+            reranker_module._product_similarity(
+                first,
+                second,
+                RerankIntent(query=""),
+                config,
+            ),
+            1.0,
+        )
+
+    def test_zero_redundancy_weight_disables_diversity_reordering(self) -> None:
+        items = [
+            scored("P", 1.0, 1, title="same"),
+            scored("DUP", 1.0, 2, title="same"),
+            scored("DIVERSE", 1.0, 3, title="different"),
+        ]
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=PolicyConfig(
+                protected_prefix=1,
+                browsing_redundancy_weight=0.0,
+                promotion_boundary=0,
+            ),
+        )
+
+        self.assertEqual([item.candidate.parent_asin for item in ranked], ["P", "DUP", "DIVERSE"])
+
+    def test_browsing_protects_prefix_and_diversifies_inside_one_band(self) -> None:
+        items = [
+            scored("P1", 1.000, 1, title="retro black sneaker"),
+            scored("P2", 0.990, 2, title="formal leather shoe"),
+            scored("P3", 0.980, 3, title="running trainer"),
+            scored("DUP", 0.900, 4, title="retro black sneaker"),
+            scored("DIVERSE", 0.899, 5, title="trail sandal"),
+            scored("LAST", 0.898, 6, title="retro black sneaker"),
+        ]
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=PolicyConfig(promotion_boundary=0),
+        )
+
+        self.assertEqual([item.candidate.parent_asin for item in ranked[:3]], ["P1", "P2", "P3"])
+        self.assertEqual(ranked[3].candidate.parent_asin, "DIVERSE")
+
+    def test_browsing_never_crosses_relevance_bands(self) -> None:
+        items = [
+            scored("P1", 1.0, 1, title="same"),
+            scored("P2", 0.99, 2, title="same"),
+            scored("P3", 0.98, 3, title="same"),
+            scored("HIGH_DUP", 0.90, 4, title="same"),
+            scored("LOW_DIVERSE", 0.80, 5, title="different"),
+        ]
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=PolicyConfig(promotion_boundary=0),
+        )
+
+        self.assertLess(
+            next(item.final_rank for item in ranked if item.candidate.parent_asin == "HIGH_DUP"),
+            next(item.final_rank for item in ranked if item.candidate.parent_asin == "LOW_DIVERSE"),
+        )
+
+    def test_products_selected_in_earlier_bands_affect_later_redundancy(self) -> None:
+        items = [
+            scored("P1", 1.000, 1, title="protected one"),
+            scored("P2", 0.990, 2, title="protected two"),
+            scored("P3", 0.980, 3, title="protected three"),
+            scored("EARLIER", 0.900, 4, title="retro sneaker"),
+            scored("LATER_DUP", 0.800, 5, title="retro sneaker"),
+            scored("LATER_DIVERSE", 0.799, 6, title="trail sandal"),
+        ]
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=PolicyConfig(promotion_boundary=0),
+        )
+
+        self.assertLess(
+            next(item.final_rank for item in ranked if item.candidate.parent_asin == "LATER_DIVERSE"),
+            next(item.final_rank for item in ranked if item.candidate.parent_asin == "LATER_DUP"),
+        )
+
+    def test_browsing_leaves_candidates_after_rerank_pool_in_base_order(self) -> None:
+        items = [
+            scored("P", 1.0, 1, title="same"),
+            scored("POOL", 1.0, 2, title="same"),
+            scored("TAIL_A", 1.0, 3, title="same"),
+            scored("TAIL_B", 1.0, 4, title="different"),
+        ]
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=PolicyConfig(
+                protected_prefix=1,
+                rerank_pool_size=2,
+                promotion_boundary=0,
+            ),
+        )
+
+        self.assertEqual([item.candidate.parent_asin for item in ranked[2:]], ["TAIL_A", "TAIL_B"])
+
+    def test_browsing_mmr_cannot_cross_constraint_quality_partition(self) -> None:
+        intent = RerankIntent(
+            query="",
+            intent_mode="browsing",
+            hard_constraints={"color": ["black"]},
+        )
+        items = [
+            scored("P1", 1.000, 1, title="same"),
+            scored("P2", 0.990, 2, title="same"),
+            scored("P3", 0.980, 3, title="same"),
+            scored("VALID_DUP", 0.900, 4, title="same", details={"Color": "Black"}),
+            scored("INVALID_DIVERSE", 0.899, 5, title="different", details={"Color": "Red"}),
+        ]
+
+        ranked = rerank(intent, items, policy_config=PolicyConfig(promotion_boundary=0))
+
+        self.assertEqual(ranked[3].candidate.parent_asin, "VALID_DUP")
+
     def test_nearer_around_budget_candidate_ranks_above_farther_candidate(self) -> None:
         intent = RerankIntent(
             query="",

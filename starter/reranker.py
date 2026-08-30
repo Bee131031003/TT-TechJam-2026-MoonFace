@@ -580,6 +580,139 @@ def _relevance_bands(
     ]
 
 
+def _constraint_tokens(intent: RerankIntent) -> set[str]:
+    # V1 removes fixed tokens globally across similarity fields. A token can
+    # have another semantic role elsewhere, so attribute-specific removal is
+    # intentionally reserved for a future contract-aware refinement.
+    return {
+        token
+        for values in intent.hard_constraints.values()
+        for value in values
+        for token in _tokens(value)
+    }
+
+
+def _jaccard(left: set[str], right: set[str]) -> float:
+    union = left | right
+    return 0.0 if not union else len(left & right) / len(union)
+
+
+def _product_similarity(
+    left: Candidate,
+    right: Candidate,
+    intent: RerankIntent,
+    policy_config: PolicyConfig,
+) -> float:
+    fixed = _constraint_tokens(intent)
+    weights = {
+        "title": policy_config.title_similarity_weight,
+        "categories": policy_config.category_similarity_weight,
+        "features": policy_config.feature_similarity_weight,
+        "store": policy_config.store_similarity_weight,
+    }
+    positive = {
+        field_name: weight
+        for field_name, weight in weights.items()
+        if math.isfinite(weight) and weight > 0.0
+    }
+    denominator = sum(positive.values())
+    if denominator == 0.0:
+        return 0.0
+    return sum(
+        weight
+        * _jaccard(
+            _tokens(left.product.get(field_name)) - fixed,
+            _tokens(right.product.get(field_name)) - fixed,
+        )
+        for field_name, weight in positive.items()
+    ) / denominator
+
+
+def _mmr_metrics(
+    item: _PolicyCandidate,
+    selected: list[_PolicyCandidate],
+    intent: RerankIntent,
+    policy_config: PolicyConfig,
+) -> tuple[float, float, float]:
+    maximum_similarity = max(
+        (
+            _product_similarity(
+                item.scored.candidate,
+                chosen.scored.candidate,
+                intent,
+                policy_config,
+            )
+            for chosen in selected
+        ),
+        default=0.0,
+    )
+    relevance_weight = _effective_nonnegative(
+        policy_config.browsing_relevance_weight
+    )
+    redundancy_weight = _effective_nonnegative(
+        policy_config.browsing_redundancy_weight
+    )
+    penalty = redundancy_weight * maximum_similarity
+    utility = relevance_weight * item.normalized_relevance - penalty
+    return maximum_similarity, penalty, utility
+
+
+def _select_browsing(
+    intent: RerankIntent,
+    items: list[_PolicyCandidate],
+    policy_config: PolicyConfig,
+) -> tuple[list[_PolicyCandidate], dict[int, dict[str, float]], int]:
+    pool_size = min(max(policy_config.rerank_pool_size, 0), len(items))
+    pool, tail = items[:pool_size], items[pool_size:]
+    protected_count = min(max(policy_config.protected_prefix, 0), len(pool))
+    protected = list(pool[:protected_count])
+    bands = _relevance_bands(
+        pool[protected_count:],
+        policy_config.near_tie_threshold,
+    )
+    selected = list(protected)
+    ordered = list(protected)
+    diagnostics: dict[int, dict[str, float]] = {}
+
+    for band in bands:
+        remaining = list(band)
+        while remaining:
+            best_quality = min(item.constraint_quality for item in remaining)
+            partition = [
+                item
+                for item in remaining
+                if item.constraint_quality == best_quality
+            ]
+            metrics = {
+                item.base_rank: _mmr_metrics(
+                    item,
+                    selected,
+                    intent,
+                    policy_config,
+                )
+                for item in partition
+            }
+            chosen = min(
+                partition,
+                key=lambda item: (
+                    -metrics[item.base_rank][2],
+                    item.base_rank,
+                    item.scored.candidate.parent_asin,
+                ),
+            )
+            maximum_similarity, penalty, utility = metrics[chosen.base_rank]
+            diagnostics[chosen.base_rank] = {
+                "maximum_similarity": maximum_similarity,
+                "redundancy_penalty": penalty,
+                "selection_utility": utility,
+            }
+            remaining.remove(chosen)
+            selected.append(chosen)
+            ordered.append(chosen)
+
+    return ordered + tail, diagnostics, len(bands)
+
+
 def _ranked_results(
     ordered: list[_PolicyCandidate],
     selection_metrics: Mapping[int, Mapping[str, float]],
@@ -649,6 +782,7 @@ def rerank(
     pool_size = min(max(policy_config.rerank_pool_size, 0), len(items))
     pool, tail = items[:pool_size], items[pool_size:]
 
+    selection_metrics: Mapping[int, Mapping[str, float]] = {}
     if mode == "buying":
         bands = _relevance_bands(pool, policy_config.near_tie_threshold)
         ordered = [
@@ -664,13 +798,19 @@ def rerank(
             )
         ] + tail
         band_count = len(bands)
+    elif mode == "browsing":
+        ordered, selection_metrics, band_count = _select_browsing(
+            intent,
+            items,
+            policy_config,
+        )
     else:
         ordered = items
         band_count = 0
 
     return _ranked_results(
         ordered,
-        selection_metrics={},
+        selection_metrics=selection_metrics,
         score_min=score_min,
         score_max=score_max,
         band_count=band_count,
