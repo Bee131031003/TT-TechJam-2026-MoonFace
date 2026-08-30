@@ -87,8 +87,14 @@ class ScoringConfig:
     budget_compatible_boost: float = 0.15
     budget_violation_penalty: float = 0.30
     negative_violation_penalty: float = 0.35
-    around_budget_match_tolerance: float = 0.20
-    around_budget_violation_tolerance: float = 0.50
+    around_budget_small_upper_bound: float = 1_000.0
+    around_budget_medium_upper_bound: float = 10_000.0
+    around_budget_small_acceptance: float = 0.35
+    around_budget_medium_acceptance: float = 0.25
+    around_budget_large_acceptance: float = 0.15
+    # Explicit legacy values opt back into the former bucketed behavior.
+    around_budget_match_tolerance: float | None = None
+    around_budget_violation_tolerance: float | None = None
     field_weights: Mapping[str, float] = field(default_factory=_default_field_weights)
 
 
@@ -195,32 +201,57 @@ def intent_from_message(
     )
 
 
+def _around_budget_acceptance_fraction(target: float, config: ScoringConfig) -> float:
+    if target < config.around_budget_small_upper_bound:
+        return config.around_budget_small_acceptance
+    if target < config.around_budget_medium_upper_bound:
+        return config.around_budget_medium_acceptance
+    return config.around_budget_large_acceptance
+
+
 def _budget_signals(
-    intent: RerankIntent,
-    candidate: Candidate,
+    budget: BudgetConstraint | None,
+    raw_price: object,
     config: ScoringConfig,
 ) -> tuple[float, float]:
-    if intent.budget is None:
-        return 0.0, 0.0
-    raw_price = candidate.product.get("price")
-    if raw_price in (None, ""):
+    if budget is None or raw_price in (None, ""):
         return 0.0, 0.0
     try:
         price = float(raw_price)
     except (TypeError, ValueError):
         return 0.0, 0.0
 
-    target = intent.budget.value
-    if intent.budget.kind == "maximum":
-        return (1.0, 0.0) if price <= target else (0.0, 1.0)
-    if target <= 0:
+    target = budget.value
+    if not math.isfinite(price) or price < 0 or not math.isfinite(target) or target <= 0:
         return 0.0, 0.0
+    if budget.kind == "maximum":
+        return (1.0, 0.0) if price <= target else (0.0, 1.0)
+    if budget.kind != "around":
+        return 0.0, 0.0
+
     relative_difference = abs(price - target) / target
-    if relative_difference <= config.around_budget_match_tolerance:
-        return 1.0, 0.0
-    if relative_difference > config.around_budget_violation_tolerance:
-        return 0.0, 1.0
-    return 0.0, 0.0
+    if (
+        config.around_budget_match_tolerance is not None
+        or config.around_budget_violation_tolerance is not None
+    ):
+        match_tolerance = config.around_budget_match_tolerance
+        violation_tolerance = config.around_budget_violation_tolerance
+        if match_tolerance is None:
+            match_tolerance = 0.20
+        if violation_tolerance is None:
+            violation_tolerance = 0.50
+        if relative_difference <= match_tolerance:
+            return 1.0, 0.0
+        if relative_difference > violation_tolerance:
+            return 0.0, 1.0
+        return 0.0, 0.0
+
+    acceptance = _around_budget_acceptance_fraction(target, config)
+    if acceptance <= 0:
+        return 0.0, 0.0
+    compatible = max(0.0, 1.0 - relative_difference / acceptance)
+    violation = min(max((relative_difference - acceptance) / acceptance, 0.0), 1.0)
+    return compatible, violation
 
 
 def extract_signals(
@@ -258,7 +289,11 @@ def extract_signals(
 
     candidate_tokens = set().union(*field_tokens.values())
     matched_exclusions = tuple(term for term in intent.excluded_terms if term in candidate_tokens)
-    budget_compatible, budget_violation = _budget_signals(intent, candidate, config)
+    budget_compatible, budget_violation = _budget_signals(
+        intent.budget,
+        candidate.product.get("price"),
+        config,
+    )
     return CandidateSignals(
         retrieval_rank_signal=retrieval_signal,
         query_coverage=query_coverage,

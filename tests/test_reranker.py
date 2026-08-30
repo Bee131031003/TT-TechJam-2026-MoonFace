@@ -5,6 +5,7 @@ import unittest
 
 from starter.reranker import (
     BaseScore,
+    BudgetConstraint,
     Candidate,
     CandidateSignals,
     RerankIntent,
@@ -44,6 +45,19 @@ def candidate(parent_asin: str = "A", rank: int = 1, **metadata: object) -> Cand
 
 
 class SignalExtractionTest(unittest.TestCase):
+    def normalized_budget_signals(
+        self,
+        budget: BudgetConstraint,
+        price: object,
+        config: ScoringConfig,
+    ) -> tuple[float, float]:
+        signals = extract_signals(
+            RerankIntent(query="", budget=budget),
+            candidate(price=price),
+            config,
+        )
+        return signals.budget_compatible, signals.budget_violation
+
     def test_query_coverage_rewards_terms_covered_across_fields(self) -> None:
         config = ScoringConfig(field_weights={
             "title": 1.0,
@@ -108,6 +122,110 @@ class SignalExtractionTest(unittest.TestCase):
         self.assertEqual(signals.budget_compatible, 0.0)
         self.assertEqual(signals.budget_violation, 1.0)
         self.assertEqual(score.weighted_contributions["budget"], -0.3)
+
+    def test_around_budget_signal_strengths_follow_tiered_curve(self) -> None:
+        config = ScoringConfig()
+        cases = [
+            (BudgetConstraint("around", 500.0), 500.0, (1.0, 0.0)),
+            (BudgetConstraint("around", 500.0), 587.5, (0.5, 0.0)),
+            (BudgetConstraint("around", 500.0), 675.0, (0.0, 0.0)),
+            (BudgetConstraint("around", 500.0), 762.5, (0.0, 0.5)),
+            (BudgetConstraint("around", 500.0), 850.0, (0.0, 1.0)),
+            (BudgetConstraint("around", 5_000.0), 5_625.0, (0.5, 0.0)),
+            (BudgetConstraint("around", 5_000.0), 6_250.0, (0.0, 0.0)),
+            (BudgetConstraint("around", 5_000.0), 6_875.0, (0.0, 0.5)),
+            (BudgetConstraint("around", 5_000.0), 7_500.0, (0.0, 1.0)),
+            (BudgetConstraint("around", 20_000.0), 21_500.0, (0.5, 0.0)),
+            (BudgetConstraint("around", 20_000.0), 23_000.0, (0.0, 0.0)),
+            (BudgetConstraint("around", 20_000.0), 24_500.0, (0.0, 0.5)),
+            (BudgetConstraint("around", 20_000.0), 26_000.0, (0.0, 1.0)),
+        ]
+
+        for budget, price, expected in cases:
+            with self.subTest(target=budget.value, price=price):
+                compatible, violation = self.normalized_budget_signals(budget, price, config)
+                self.assertAlmostEqual(compatible, expected[0])
+                self.assertAlmostEqual(violation, expected[1])
+
+    def test_around_budget_tiers_use_the_normalized_target_value(self) -> None:
+        config = ScoringConfig()
+        boundary_cases = [
+            (999.99, 1_349.9865),
+            (1_000.0, 1_250.0),
+            (9_999.99, 12_499.9875),
+            (10_000.0, 11_500.0),
+        ]
+
+        for target, price in boundary_cases:
+            with self.subTest(target=target):
+                compatible, violation = self.normalized_budget_signals(
+                    BudgetConstraint("around", target),
+                    price,
+                    config,
+                )
+                self.assertAlmostEqual(compatible, 0.0)
+                self.assertAlmostEqual(violation, 0.0)
+
+    def test_around_budget_scoring_is_symmetric_and_caps_penalties(self) -> None:
+        config = ScoringConfig()
+        budget = BudgetConstraint("around", 500.0)
+
+        self.assertEqual(self.normalized_budget_signals(budget, 325.0, config), (0.0, 0.0))
+        self.assertEqual(self.normalized_budget_signals(budget, 675.0, config), (0.0, 0.0))
+        self.assertEqual(self.normalized_budget_signals(budget, 100.0, config), (0.0, 1.0))
+        self.assertEqual(self.normalized_budget_signals(budget, 900.0, config), (0.0, 1.0))
+
+    def test_budget_signals_keep_invalid_values_neutral_and_zero_price_valid(self) -> None:
+        config = ScoringConfig()
+        budget = BudgetConstraint("around", 500.0)
+
+        for price in (None, "—", -1.0):
+            with self.subTest(price=price):
+                self.assertEqual(
+                    self.normalized_budget_signals(budget, price, config),
+                    (0.0, 0.0),
+                )
+        self.assertEqual(
+            self.normalized_budget_signals(BudgetConstraint("around", 0.0), 0.0, config),
+            (0.0, 0.0),
+        )
+        self.assertEqual(self.normalized_budget_signals(budget, 0.0, config), (0.0, 1.0))
+
+    def test_maximum_budget_signal_behavior_is_unchanged(self) -> None:
+        config = ScoringConfig()
+        budget = BudgetConstraint("maximum", 100.0)
+
+        self.assertEqual(self.normalized_budget_signals(budget, 80.0, config), (1.0, 0.0))
+        self.assertEqual(self.normalized_budget_signals(budget, 180.0, config), (0.0, 1.0))
+
+    def test_nonpositive_and_nonfinite_budget_targets_are_neutral(self) -> None:
+        config = ScoringConfig()
+
+        for kind in ("around", "maximum"):
+            for target in (-1.0, float("-inf"), float("inf"), float("nan")):
+                with self.subTest(kind=kind, target=target):
+                    self.assertEqual(
+                        self.normalized_budget_signals(
+                            BudgetConstraint(kind, target),
+                            100.0,
+                            config,
+                        ),
+                        (0.0, 0.0),
+                    )
+
+    def test_explicit_legacy_tolerances_preserve_bucket_behavior(self) -> None:
+        try:
+            config = ScoringConfig(
+                around_budget_match_tolerance=0.20,
+                around_budget_violation_tolerance=0.50,
+            )
+        except TypeError as error:
+            self.fail(f"legacy ScoringConfig keywords must remain accepted: {error}")
+        budget = BudgetConstraint("around", 100.0)
+
+        self.assertEqual(self.normalized_budget_signals(budget, 110.0, config), (1.0, 0.0))
+        self.assertEqual(self.normalized_budget_signals(budget, 130.0, config), (0.0, 0.0))
+        self.assertEqual(self.normalized_budget_signals(budget, 160.0, config), (0.0, 1.0))
 
     def test_negative_constraint_parser_is_conservative(self) -> None:
         self.assertEqual(intent_from_message("Those options are not quite right yet").excluded_terms, ())
@@ -182,6 +300,18 @@ class BaseScorerTest(unittest.TestCase):
 
 
 class PolicyRerankerTest(unittest.TestCase):
+    def test_nearer_around_budget_candidate_ranks_above_farther_candidate(self) -> None:
+        intent = RerankIntent(
+            query="",
+            budget=BudgetConstraint("around", 100.0),
+        )
+        farther = candidate("FAR", 1, price=145.0)
+        nearer = candidate("NEAR", 2, price=100.0)
+
+        ranked = rank_candidates(intent, [farther, nearer], ScoringConfig())
+
+        self.assertEqual([item.candidate.parent_asin for item in ranked], ["NEAR", "FAR"])
+
     def test_reranker_returns_the_complete_pool_with_all_ranks(self) -> None:
         intent = RerankIntent(query="running shoes", intent_mode="uncertain")
         candidates = [
