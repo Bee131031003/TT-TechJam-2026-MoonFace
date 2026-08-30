@@ -634,7 +634,30 @@ def _mmr_metrics(
     intent: RerankIntent,
     policy_config: PolicyConfig,
 ) -> tuple[float, float, float]:
-    maximum_similarity = max(
+    maximum_similarity = _maximum_similarity(
+        item,
+        selected,
+        intent,
+        policy_config,
+    )
+    relevance_weight = _effective_nonnegative(
+        policy_config.browsing_relevance_weight
+    )
+    redundancy_weight = _effective_nonnegative(
+        policy_config.browsing_redundancy_weight
+    )
+    penalty = redundancy_weight * maximum_similarity
+    utility = relevance_weight * item.normalized_relevance - penalty
+    return maximum_similarity, penalty, utility
+
+
+def _maximum_similarity(
+    item: _PolicyCandidate,
+    selected: list[_PolicyCandidate],
+    intent: RerankIntent,
+    policy_config: PolicyConfig,
+) -> float:
+    return max(
         (
             _product_similarity(
                 item.scored.candidate,
@@ -646,15 +669,109 @@ def _mmr_metrics(
         ),
         default=0.0,
     )
-    relevance_weight = _effective_nonnegative(
-        policy_config.browsing_relevance_weight
+
+
+def _promotion_allowed(
+    candidate_item: _PolicyCandidate,
+    all_remaining: list[_PolicyCandidate],
+    selected: list[_PolicyCandidate],
+    output_slot: int,
+    intent: RerankIntent,
+    policy_config: PolicyConfig,
+) -> bool:
+    boundary = max(policy_config.promotion_boundary, 0)
+    if output_slot > boundary or candidate_item.base_rank <= boundary:
+        return True
+    incumbents = [
+        item
+        for item in all_remaining
+        if item.base_rank <= boundary
+    ]
+    if not incumbents:
+        return False
+    displaced = max(incumbents, key=lambda item: item.base_rank)
+    threshold = _effective_nonnegative(policy_config.near_tie_threshold)
+    if abs(
+        candidate_item.normalized_relevance - displaced.normalized_relevance
+    ) > threshold:
+        return False
+    if candidate_item.constraint_quality > displaced.constraint_quality:
+        return False
+    redundancy_gain = (
+        _maximum_similarity(displaced, selected, intent, policy_config)
+        - _maximum_similarity(candidate_item, selected, intent, policy_config)
     )
-    redundancy_weight = _effective_nonnegative(
-        policy_config.browsing_redundancy_weight
+    minimum_gain = _effective_nonnegative(
+        policy_config.promotion_min_redundancy_gain
     )
-    penalty = redundancy_weight * maximum_similarity
-    utility = relevance_weight * item.normalized_relevance - penalty
-    return maximum_similarity, penalty, utility
+    return redundancy_gain >= minimum_gain
+
+
+def _choose_browsing_candidate(
+    remaining_in_band: list[_PolicyCandidate],
+    all_remaining: list[_PolicyCandidate],
+    selected: list[_PolicyCandidate],
+    output_slot: int,
+    intent: RerankIntent,
+    policy_config: PolicyConfig,
+) -> tuple[_PolicyCandidate, tuple[float, float, float]]:
+    quality_levels = sorted({
+        item.constraint_quality
+        for item in remaining_in_band
+    })
+    for quality in quality_levels:
+        partition = [
+            item
+            for item in remaining_in_band
+            if item.constraint_quality == quality
+        ]
+        metrics = {
+            item.base_rank: _mmr_metrics(
+                item,
+                selected,
+                intent,
+                policy_config,
+            )
+            for item in partition
+        }
+        candidates_by_utility = sorted(
+            partition,
+            key=lambda item: (
+                -metrics[item.base_rank][2],
+                item.base_rank,
+                item.scored.candidate.parent_asin,
+            ),
+        )
+        for item in candidates_by_utility:
+            if _promotion_allowed(
+                item,
+                all_remaining,
+                selected,
+                output_slot,
+                intent,
+                policy_config,
+            ):
+                return item, metrics[item.base_rank]
+
+    boundary = max(policy_config.promotion_boundary, 0)
+    incumbents = [
+        item
+        for item in remaining_in_band
+        if item.base_rank <= boundary
+    ]
+    fallback = min(
+        incumbents or remaining_in_band,
+        key=lambda item: (
+            item.base_rank,
+            item.scored.candidate.parent_asin,
+        ),
+    )
+    return fallback, _mmr_metrics(
+        fallback,
+        selected,
+        intent,
+        policy_config,
+    )
 
 
 def _select_browsing(
@@ -673,40 +790,28 @@ def _select_browsing(
     selected = list(protected)
     ordered = list(protected)
     diagnostics: dict[int, dict[str, float]] = {}
+    all_remaining = [item for band in bands for item in band]
 
     for band in bands:
         remaining = list(band)
         while remaining:
-            best_quality = min(item.constraint_quality for item in remaining)
-            partition = [
-                item
-                for item in remaining
-                if item.constraint_quality == best_quality
-            ]
-            metrics = {
-                item.base_rank: _mmr_metrics(
-                    item,
-                    selected,
-                    intent,
-                    policy_config,
-                )
-                for item in partition
-            }
-            chosen = min(
-                partition,
-                key=lambda item: (
-                    -metrics[item.base_rank][2],
-                    item.base_rank,
-                    item.scored.candidate.parent_asin,
-                ),
+            output_slot = len(ordered) + 1
+            chosen, chosen_metrics = _choose_browsing_candidate(
+                remaining,
+                all_remaining,
+                selected,
+                output_slot,
+                intent,
+                policy_config,
             )
-            maximum_similarity, penalty, utility = metrics[chosen.base_rank]
+            maximum_similarity, penalty, utility = chosen_metrics
             diagnostics[chosen.base_rank] = {
                 "maximum_similarity": maximum_similarity,
                 "redundancy_penalty": penalty,
                 "selection_utility": utility,
             }
             remaining.remove(chosen)
+            all_remaining.remove(chosen)
             selected.append(chosen)
             ordered.append(chosen)
 

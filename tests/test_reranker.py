@@ -729,6 +729,102 @@ class PolicyRerankerTest(unittest.TestCase):
 
         self.assertEqual(ranked[3].candidate.parent_asin, "VALID_DUP")
 
+    def test_selection_time_guard_allows_meaningful_boundary_promotion(self) -> None:
+        items = [
+            scored("P", 1.0, 1, title="same shoe"),
+            scored("A", 1.0, 2, title="same shoe"),
+            scored("B", 1.0, 3, title="same shoe"),
+            scored("C", 1.0, 4, title="same shoe"),
+            scored("DIVERSE", 1.0, 5, title="different sandal"),
+        ]
+        config = PolicyConfig(
+            protected_prefix=1,
+            near_tie_threshold=1.0,
+            promotion_boundary=4,
+            promotion_min_redundancy_gain=0.5,
+            title_similarity_weight=1.0,
+            category_similarity_weight=0.0,
+            feature_similarity_weight=0.0,
+            store_similarity_weight=0.0,
+        )
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=config,
+        )
+
+        diverse = next(
+            item for item in ranked if item.candidate.parent_asin == "DIVERSE"
+        )
+        self.assertLess(diverse.final_rank, 5)
+
+    def test_selection_time_guard_defers_failed_outsider_until_after_boundary(self) -> None:
+        items = [
+            scored("P", 1.0, 1, title="same shoe"),
+            scored("A", 1.0, 2, title="same shoe"),
+            scored("B", 1.0, 3, title="same shoe"),
+            scored("C", 1.0, 4, title="same shoe"),
+            scored("DIVERSE", 1.0, 5, title="different sandal"),
+        ]
+        config = PolicyConfig(
+            protected_prefix=1,
+            near_tie_threshold=1.0,
+            promotion_boundary=4,
+            promotion_min_redundancy_gain=1.1,
+            title_similarity_weight=1.0,
+            category_similarity_weight=0.0,
+            feature_similarity_weight=0.0,
+            store_similarity_weight=0.0,
+        )
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=config,
+        )
+
+        self.assertEqual(
+            [item.candidate.parent_asin for item in ranked[:4]],
+            ["P", "A", "B", "C"],
+        )
+        self.assertEqual(ranked[4].candidate.parent_asin, "DIVERSE")
+
+    def test_deferred_candidate_recomputes_against_actual_selected_sequence(self) -> None:
+        items = [
+            scored("P", 1.0, 1, title="p"),
+            scored("A", 1.0, 2, title="p c"),
+            scored("B", 1.0, 3, title="p c"),
+            scored("C", 1.0, 4, title="p c"),
+            scored("D", 1.0, 5, title="d"),
+        ]
+        config = PolicyConfig(
+            protected_prefix=1,
+            near_tie_threshold=1.0,
+            promotion_boundary=4,
+            promotion_min_redundancy_gain=0.75,
+            title_similarity_weight=1.0,
+            category_similarity_weight=0.0,
+            feature_similarity_weight=0.0,
+            store_similarity_weight=0.0,
+        )
+
+        ranked = rerank(
+            RerankIntent(query="", intent_mode="browsing"),
+            items,
+            policy_config=config,
+        )
+        by_id = {item.candidate.parent_asin: item for item in ranked}
+
+        self.assertEqual(by_id["A"].final_rank, 2)
+        self.assertEqual(by_id["D"].final_rank, 3)
+        self.assertEqual(by_id["D"].policy_adjustments["selected_at_step"], 3.0)
+        self.assertEqual(by_id["D"].final_score, by_id["D"].base_relevance_score)
+        self.assertGreater(by_id["D"].policy_adjustments["policy_swap_count"], 0.0)
+        self.assertEqual(by_id["D"].policy_adjustments["normalized_score_range"], 0.0)
+        self.assertEqual(by_id["D"].policy_adjustments["policy_band_count"], 1.0)
+        self.assertEqual(by_id["D"].policy_adjustments["policy_band_size"], 4.0)
+
     def test_nearer_around_budget_candidate_ranks_above_farther_candidate(self) -> None:
         intent = RerankIntent(
             query="",
