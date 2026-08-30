@@ -58,6 +58,19 @@ Each hard-constraint key maps to one or more acceptable normalized values. Value
 
 This V1 mapping cannot express two independently mandatory values for the same key. Person 1 must not encode `feature=["waterproof", "insulated"]` when both are required, because Person 3 will interpret that list as OR. Extending the shared constraint representation for repeated cumulative clauses is outside this implementation's scope.
 
+### Deferred V2 contract extension
+
+V2 should support multiple cumulative clauses for the same attribute. Clauses would combine with AND, while acceptable values inside one clause would retain OR semantics:
+
+```json
+[
+  {"attribute": "feature", "acceptable_values": ["waterproof"]},
+  {"attribute": "feature", "acceptable_values": ["insulated"]}
+]
+```
+
+This extension requires coordination with Person 1 and is deliberately excluded from V1. Until that contract exists, Person 1 must treat every value list in `hard_constraints` as alternatives rather than independently mandatory values.
+
 Constraint evaluation is isolated behind:
 
 ```python
@@ -90,6 +103,8 @@ Missing information is never a violation. Attribute-aware primary evidence deter
 | unknown key | a same-name entry in `details` | `title`, `categories`, `features`, `description`, `store` |
 
 Matching is performed within one routed field at a time, so tokens from unrelated fields cannot combine into false matches such as color `black` plus description `diamond pattern` satisfying brand `Black Diamond`. All tokens of one acceptable value must be present in the same routed field value.
+
+A value occurrence preceded immediately by `not`, `no`, or `without`, or prefixed with `non-`, is not positive match evidence unless that marker is itself part of the normalized acceptable value. Examples such as `not waterproof`, `without leather`, and `non-waterproof` therefore cannot prove satisfaction for `waterproof` or `leather`. This conservative local check is applied to both primary and fallback fields. In primary evidence, an explicit non-match can still lead to `VIOLATED`; in fallback evidence, a negated occurrence is merely ignored, leaving the result `UNKNOWN` when no other positive match exists. V1 does not attempt general semantic negation analysis.
 
 Each candidate receives a constraint-quality tuple of `(violated_count, unknown_count)`, ordered ascending. This produces `satisfied > unknown > violated` without turning absent metadata into a strong negative decision.
 
@@ -151,7 +166,7 @@ mmr_utility = 0.90 * normalized_relevance - 0.10 * max_similarity
 
 The candidate with greatest MMR utility is selected next. Ties retain base order and then use `parent_asin` for determinism.
 
-### Top-10 entry guard
+### Selection-time promotion guard
 
 A product whose base rank is numerically greater than `promotion_boundary` may enter the protected output region only when all three conditions hold against the base-region product it would displace. The competition default of `10` makes that region the top 10:
 
@@ -160,7 +175,8 @@ A product whose base rank is numerically greater than `promotion_boundary` may e
 3. the following redundancy gain is at least `promotion_min_redundancy_gain`:
 
 ```text
-boundary_context = protected prefix + candidates finalized before the boundary slot
+boundary_context = all candidates finalized before the current output slot
+displaced_candidate = the unselected base-region candidate with the greatest base rank
 promoted_redundancy = max_similarity(promoted_candidate, boundary_context)
 displaced_redundancy = max_similarity(displaced_candidate, boundary_context)
 redundancy_gain = displaced_redundancy - promoted_redundancy
@@ -168,7 +184,15 @@ redundancy_gain = displaced_redundancy - promoted_redundancy
 
 The same `boundary_context` is used for both candidates. If it is empty, both redundancies and the gain are `0.0`.
 
-After greedy selection, boundary-crossing promotions that fail any condition are reverted while preserving the relative policy order of all unaffected candidates.
+The guard is enforced during greedy selection, before an outsider is placed into a protected-region slot:
+
+1. Calculate MMR utilities for the remaining candidates in the active relevance band and constraint-quality partition.
+2. If the greatest-utility candidate originated outside the protected output region, evaluate it against the current `displaced_candidate` using the three promotion conditions.
+3. If it passes, select it normally.
+4. If it fails, mark it ineligible for this output slot and evaluate the next-greatest-utility candidate. It remains eligible for later slots and its utility is recomputed against the actual `Selected` set then.
+5. If every remaining candidate in the active quality partition is ineligible for the protected slot, consider the next constraint-quality partition in the same relevance band. This is the only case where the promotion guard overrides quality-partition order.
+
+No post-hoc reversion occurs. Consequently, every later MMR utility is calculated from the sequence that actually survives into the final ranking.
 
 ## Diagnostics
 
@@ -205,7 +229,8 @@ For relevance-only candidates, selection diagnostics are neutral and `selected_a
 
 Tests in `tests/test_reranker.py` will cover:
 
-- buying and uncertain relevance preservation;
+- uncertain exact relevance preservation;
+- buying relevance-band preservation, within-band constraint-quality promotion, and absence of MMR;
 - rejection of a runtime `boundary` special case;
 - protected-prefix stability;
 - no movement across relevance bands;
@@ -217,7 +242,8 @@ Tests in `tests/test_reranker.py` will cover:
 - attribute-aware matching preventing cross-field false positives;
 - OR semantics within a hard-constraint value list and AND semantics across keys;
 - no hard guard arising from the temporary message parser;
-- Top-10 entry guard acceptance and rejection paths;
+- selection-time promotion-guard acceptance, deferral, and recomputation paths;
+- negated fallback values not proving constraint satisfaction;
 - deterministic ties, complete-pool output, non-mutation, and policy diagnostics;
 - configuration changes affecting each heuristic;
 - preservation of existing budget and pointwise scorer tests.
