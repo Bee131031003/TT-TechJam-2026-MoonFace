@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import unittest
 
+import starter.reranker as reranker_module
 from starter.reranker import (
     BaseScore,
     BudgetConstraint,
@@ -300,6 +302,33 @@ class BaseScorerTest(unittest.TestCase):
 
 
 class PolicyRerankerTest(unittest.TestCase):
+    def test_normalized_intent_uses_hard_constraints_only(self) -> None:
+        parameters = inspect.signature(RerankIntent).parameters
+
+        self.assertIn("hard_constraints", parameters)
+        self.assertNotIn("requirements", parameters)
+
+    def test_policy_defaults_are_conservative_and_configurable(self) -> None:
+        self.assertTrue(hasattr(reranker_module, "PolicyConfig"))
+        config = reranker_module.PolicyConfig()
+
+        self.assertEqual(config.browsing_relevance_weight, 0.90)
+        self.assertEqual(config.browsing_redundancy_weight, 0.10)
+        self.assertEqual(config.protected_prefix, 3)
+        self.assertEqual(config.rerank_pool_size, 20)
+        self.assertEqual(config.near_tie_threshold, 0.05)
+        self.assertEqual(config.promotion_boundary, 10)
+        self.assertEqual(config.promotion_min_redundancy_gain, 0.10)
+        self.assertEqual(
+            (
+                config.title_similarity_weight,
+                config.category_similarity_weight,
+                config.feature_similarity_weight,
+                config.store_similarity_weight,
+            ),
+            (0.40, 0.30, 0.20, 0.10),
+        )
+
     def test_nearer_around_budget_candidate_ranks_above_farther_candidate(self) -> None:
         intent = RerankIntent(
             query="",

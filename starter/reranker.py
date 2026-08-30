@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field, replace
-from typing import Mapping
+from typing import Mapping, Sequence
 
 
 TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
@@ -54,7 +54,9 @@ class RerankIntent:
     budget: BudgetConstraint | None = None
     excluded_terms: tuple[str, ...] = ()
     positive_terms: tuple[str, ...] = ()
-    requirements: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Values within one key are OR alternatives; distinct keys combine with
+    # AND. V1 cannot express two independently mandatory clauses for one key.
+    hard_constraints: Mapping[str, Sequence[str]] = field(default_factory=dict)
     user_profile: Mapping[str, object] = field(default_factory=dict)
 
 
@@ -99,6 +101,21 @@ class ScoringConfig:
 
 
 @dataclass(frozen=True)
+class PolicyConfig:
+    browsing_relevance_weight: float = 0.90
+    browsing_redundancy_weight: float = 0.10
+    protected_prefix: int = 3
+    rerank_pool_size: int = 20
+    near_tie_threshold: float = 0.05
+    promotion_boundary: int = 10
+    promotion_min_redundancy_gain: float = 0.10
+    title_similarity_weight: float = 0.40
+    category_similarity_weight: float = 0.30
+    feature_similarity_weight: float = 0.20
+    store_similarity_weight: float = 0.10
+
+
+@dataclass(frozen=True)
 class CandidateSignals:
     retrieval_rank_signal: float
     query_coverage: float
@@ -138,6 +155,7 @@ class RankedCandidate:
 
 
 DEFAULT_CONFIG = ScoringConfig()
+DEFAULT_POLICY_CONFIG = PolicyConfig()
 
 
 def _tokens(value: object) -> set[str]:
@@ -353,8 +371,9 @@ def rerank(
     intent: RerankIntent,
     scored_candidates: list[ScoredCandidate],
     config: ScoringConfig = DEFAULT_CONFIG,
+    policy_config: PolicyConfig = DEFAULT_POLICY_CONFIG,
 ) -> list[RankedCandidate]:
-    del config  # V1 policy is deliberately weight-free and relevance-first.
+    del config, policy_config  # Policy behavior is added in later TDD tasks.
     base_order = sorted(
         scored_candidates,
         key=lambda item: (
@@ -393,5 +412,11 @@ def rank_candidates(
     intent: RerankIntent,
     candidates: list[Candidate],
     config: ScoringConfig = DEFAULT_CONFIG,
+    policy_config: PolicyConfig = DEFAULT_POLICY_CONFIG,
 ) -> list[RankedCandidate]:
-    return rerank(intent, score_candidates(intent, candidates, config), config)
+    return rerank(
+        intent,
+        score_candidates(intent, candidates, config),
+        config,
+        policy_config,
+    )
