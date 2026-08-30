@@ -16,3 +16,9 @@ docs/participant_release_checklist.md
 tests/test_5core_builder.py
 tests/test_organizer_pipeline.py
 *.log
+
+# Local reference material and datasets
+docs/superpowers/
+Documents_for_read/
+data/
+catalog_sample_pretty.json

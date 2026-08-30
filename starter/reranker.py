@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field, replace
+from typing import Mapping
+
+
+TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+QUERY_STOPWORDS = {
+    "a", "about", "actually", "an", "and", "are", "as", "ask", "at", "attribute", "be", "but",
+    "by", "for", "from", "have", "i", "in", "is", "it", "key", "looking",
+    "earlier", "ignore", "me", "my", "need", "of", "on", "one", "options", "or", "please", "preference",
+    "quite", "requirement", "right", "some", "specific", "still", "that", "the",
+    "this", "those", "to", "want", "with", "would", "you", "yet", "exploring",
+    "budget", "around", "approximately", "roughly", "under", "below", "less",
+    "than", "most", "maximum", "max", "up", "avoid", "except", "not", "don", "what",
+}
+NEGATABLE_VALUES = {
+    "black", "white", "blue", "red", "pink", "green", "brown", "gray", "grey",
+    "purple", "yellow", "orange", "cotton", "polyester", "nylon", "leather",
+    "wool", "spandex", "silk", "rayon", "fabric",
+}
+SEARCH_FIELDS = ("title", "categories", "features", "details", "description", "store")
+
+AROUND_BUDGET_RE = re.compile(
+    r"\b(?:around|about|approximately|roughly)\s*\$?\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+MAXIMUM_BUDGET_RE = re.compile(
+    r"\b(?:under|below|less\s+than|at\s+most|up\s+to|max(?:imum)?)\s*\$?\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+DIRECT_EXCLUSION_RE = re.compile(
+    r"\b(?:avoid|except)\s+(?:the\s+)?([a-z0-9][a-z0-9-]*)",
+    re.IGNORECASE,
+)
+DONT_WANT_RE = re.compile(
+    r"\b(?:do\s+not|don't)\s+want\s+(?:a\s+|an\s+|the\s+)?([a-z0-9][a-z0-9-]*)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class BudgetConstraint:
+    kind: str
+    value: float
+
+
+@dataclass(frozen=True)
+class RerankIntent:
+    query: str
+    intent_mode: str = "uncertain"
+    budget: BudgetConstraint | None = None
+    excluded_terms: tuple[str, ...] = ()
+    positive_terms: tuple[str, ...] = ()
+    requirements: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    user_profile: Mapping[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    parent_asin: str
+    product: Mapping[str, object]
+    bm25_rank: int | None = None
+    bm25_score: float | None = None
+    dense_rank: int | None = None
+    dense_score: float | None = None
+
+
+def _default_field_weights() -> dict[str, float]:
+    return {
+        "title": 1.0,
+        "categories": 0.9,
+        "features": 0.7,
+        "details": 0.65,
+        "description": 0.4,
+        "store": 0.15,
+    }
+
+
+@dataclass(frozen=True)
+class ScoringConfig:
+    candidate_pool_size: int = 50
+    retrieval_weight: float = 0.55
+    query_coverage_weight: float = 0.45
+    budget_compatible_boost: float = 0.15
+    budget_violation_penalty: float = 0.30
+    negative_violation_penalty: float = 0.35
+    around_budget_match_tolerance: float = 0.20
+    around_budget_violation_tolerance: float = 0.50
+    field_weights: Mapping[str, float] = field(default_factory=_default_field_weights)
+
+
+@dataclass(frozen=True)
+class CandidateSignals:
+    retrieval_rank_signal: float
+    query_coverage: float
+    field_coverages: Mapping[str, float]
+    query_terms: tuple[str, ...]
+    matched_query_terms: tuple[str, ...]
+    budget_compatible: float
+    budget_violation: float
+    negative_violation: float
+    matched_exclusions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BaseScore:
+    weighted_contributions: Mapping[str, float]
+    base_relevance_score: float
+
+
+@dataclass(frozen=True)
+class ScoredCandidate:
+    candidate: Candidate
+    signals: CandidateSignals
+    weighted_contributions: Mapping[str, float]
+    base_relevance_score: float
+
+
+@dataclass(frozen=True)
+class RankedCandidate:
+    candidate: Candidate
+    signals: CandidateSignals
+    weighted_contributions: Mapping[str, float]
+    base_relevance_score: float
+    base_score_rank: int
+    policy_adjustments: Mapping[str, float]
+    final_score: float
+    final_rank: int
+
+
+DEFAULT_CONFIG = ScoringConfig()
+
+
+def _tokens(value: object) -> set[str]:
+    if value is None:
+        text = ""
+    elif isinstance(value, Mapping):
+        text = " ".join(f"{key} {item}" for key, item in value.items())
+    elif isinstance(value, (list, tuple, set)):
+        text = " ".join(str(item) for item in value)
+    else:
+        text = str(value)
+    return {token.lower() for token in TOKEN_RE.findall(text)}
+
+
+def _query_terms(intent: RerankIntent) -> tuple[str, ...]:
+    if intent.positive_terms:
+        source = intent.positive_terms
+    else:
+        source = tuple(token.lower() for token in TOKEN_RE.findall(intent.query))
+    exclusions = set(intent.excluded_terms)
+    return tuple(dict.fromkeys(
+        token for token in source
+        if len(token) > 1
+        and not token.isdigit()
+        and token not in QUERY_STOPWORDS
+        and token not in exclusions
+    ))
+
+
+def _parse_budget(message: str) -> BudgetConstraint | None:
+    around = AROUND_BUDGET_RE.search(message)
+    if around:
+        return BudgetConstraint(kind="around", value=float(around.group(1)))
+    maximum = MAXIMUM_BUDGET_RE.search(message)
+    if maximum:
+        return BudgetConstraint(kind="maximum", value=float(maximum.group(1)))
+    return None
+
+
+def _parse_exclusions(message: str) -> tuple[str, ...]:
+    lowered = message.lower()
+    found = [match.group(1).lower() for match in DIRECT_EXCLUSION_RE.finditer(lowered)]
+    found.extend(match.group(1).lower() for match in DONT_WANT_RE.finditer(lowered))
+    for value in NEGATABLE_VALUES:
+        if re.search(rf"\bnot\s+{re.escape(value)}\b", lowered):
+            found.append(value)
+    return tuple(dict.fromkeys(found))
+
+
+def intent_from_message(
+    user_message: str,
+    user_profile: Mapping[str, object] | None = None,
+    intent_mode: str = "uncertain",
+) -> RerankIntent:
+    return RerankIntent(
+        query=user_message,
+        intent_mode=intent_mode if intent_mode in {"buying", "browsing", "uncertain"} else "uncertain",
+        budget=_parse_budget(user_message),
+        excluded_terms=_parse_exclusions(user_message),
+        user_profile=dict(user_profile or {}),
+    )
+
+
+def _budget_signals(
+    intent: RerankIntent,
+    candidate: Candidate,
+    config: ScoringConfig,
+) -> tuple[float, float]:
+    if intent.budget is None:
+        return 0.0, 0.0
+    raw_price = candidate.product.get("price")
+    if raw_price in (None, ""):
+        return 0.0, 0.0
+    try:
+        price = float(raw_price)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+
+    target = intent.budget.value
+    if intent.budget.kind == "maximum":
+        return (1.0, 0.0) if price <= target else (0.0, 1.0)
+    if target <= 0:
+        return 0.0, 0.0
+    relative_difference = abs(price - target) / target
+    if relative_difference <= config.around_budget_match_tolerance:
+        return 1.0, 0.0
+    if relative_difference > config.around_budget_violation_tolerance:
+        return 0.0, 1.0
+    return 0.0, 0.0
+
+
+def extract_signals(
+    intent: RerankIntent,
+    candidate: Candidate,
+    config: ScoringConfig = DEFAULT_CONFIG,
+) -> CandidateSignals:
+    query_terms = _query_terms(intent)
+    field_tokens = {
+        name: _tokens(candidate.product.get(name))
+        for name in SEARCH_FIELDS
+    }
+    denominator = len(query_terms)
+    field_coverages = {
+        name: 0.0 if denominator == 0 else len(set(query_terms) & tokens) / denominator
+        for name, tokens in field_tokens.items()
+    }
+
+    term_credits: list[float] = []
+    matched_terms: list[str] = []
+    for term in query_terms:
+        credit = max(
+            (float(config.field_weights.get(name, 0.0)) for name, tokens in field_tokens.items() if term in tokens),
+            default=0.0,
+        )
+        term_credits.append(credit)
+        if credit > 0:
+            matched_terms.append(term)
+    query_coverage = 0.0 if not term_credits else sum(term_credits) / len(term_credits)
+
+    if candidate.bm25_rank is None or candidate.bm25_rank < 1:
+        retrieval_signal = 0.0
+    else:
+        retrieval_signal = 1.0 / math.log2(candidate.bm25_rank + 1)
+
+    candidate_tokens = set().union(*field_tokens.values())
+    matched_exclusions = tuple(term for term in intent.excluded_terms if term in candidate_tokens)
+    budget_compatible, budget_violation = _budget_signals(intent, candidate, config)
+    return CandidateSignals(
+        retrieval_rank_signal=retrieval_signal,
+        query_coverage=query_coverage,
+        field_coverages=field_coverages,
+        query_terms=query_terms,
+        matched_query_terms=tuple(matched_terms),
+        budget_compatible=budget_compatible,
+        budget_violation=budget_violation,
+        negative_violation=1.0 if matched_exclusions else 0.0,
+        matched_exclusions=matched_exclusions,
+    )
+
+
+def score_candidate(
+    signals: CandidateSignals,
+    config: ScoringConfig = DEFAULT_CONFIG,
+) -> BaseScore:
+    contributions = {
+        "retrieval": signals.retrieval_rank_signal * config.retrieval_weight,
+        "query_coverage": signals.query_coverage * config.query_coverage_weight,
+        "budget": (
+            signals.budget_compatible * config.budget_compatible_boost
+            - signals.budget_violation * config.budget_violation_penalty
+        ),
+        "negative_violation": -signals.negative_violation * config.negative_violation_penalty,
+    }
+    return BaseScore(
+        weighted_contributions=contributions,
+        base_relevance_score=sum(contributions.values()),
+    )
+
+
+def score_candidates(
+    intent: RerankIntent,
+    candidates: list[Candidate],
+    config: ScoringConfig = DEFAULT_CONFIG,
+) -> list[ScoredCandidate]:
+    results: list[ScoredCandidate] = []
+    for candidate in candidates:
+        signals = extract_signals(intent, candidate, config)
+        base = score_candidate(signals, config)
+        results.append(ScoredCandidate(
+            candidate=candidate,
+            signals=signals,
+            weighted_contributions=base.weighted_contributions,
+            base_relevance_score=base.base_relevance_score,
+        ))
+    return results
+
+
+def _retrieval_tie_rank(candidate: Candidate) -> tuple[int, int]:
+    missing = 10**9
+    return candidate.bm25_rank or missing, candidate.dense_rank or missing
+
+
+def rerank(
+    intent: RerankIntent,
+    scored_candidates: list[ScoredCandidate],
+    config: ScoringConfig = DEFAULT_CONFIG,
+) -> list[RankedCandidate]:
+    del config  # V1 policy is deliberately weight-free and relevance-first.
+    base_order = sorted(
+        scored_candidates,
+        key=lambda item: (
+            -item.base_relevance_score,
+            *_retrieval_tie_rank(item.candidate),
+            item.candidate.parent_asin,
+        ),
+    )
+    provisional = [
+        RankedCandidate(
+            candidate=item.candidate,
+            signals=item.signals,
+            weighted_contributions=item.weighted_contributions,
+            base_relevance_score=item.base_relevance_score,
+            base_score_rank=index,
+            policy_adjustments={"relevance_first": 0.0},
+            final_score=item.base_relevance_score,
+            final_rank=0,
+        )
+        for index, item in enumerate(base_order, start=1)
+    ]
+
+    # All V1 modes preserve relevance order. The explicit whole-list stage is
+    # the stable seam for future buying/browsing policies.
+    if intent.intent_mode not in {"buying", "browsing", "uncertain"}:
+        intent = replace(intent, intent_mode="uncertain")
+    del intent
+    final_order = sorted(
+        provisional,
+        key=lambda item: (-item.final_score, item.base_score_rank, item.candidate.parent_asin),
+    )
+    return [replace(item, final_rank=index) for index, item in enumerate(final_order, start=1)]
+
+
+def rank_candidates(
+    intent: RerankIntent,
+    candidates: list[Candidate],
+    config: ScoringConfig = DEFAULT_CONFIG,
+) -> list[RankedCandidate]:
+    return rerank(intent, score_candidates(intent, candidates, config), config)

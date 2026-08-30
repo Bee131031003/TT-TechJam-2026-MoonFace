@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import copy
+import unittest
+
+from starter.reranker import (
+    BaseScore,
+    Candidate,
+    CandidateSignals,
+    RerankIntent,
+    ScoringConfig,
+    extract_signals,
+    intent_from_message,
+    rank_candidates,
+    rerank,
+    score_candidate,
+    score_candidates,
+)
+
+
+def product(**overrides: object) -> dict:
+    value = {
+        "title": "",
+        "categories": [],
+        "features": [],
+        "details": {},
+        "description": [],
+        "price": None,
+        "store": None,
+        "average_rating": 4.0,
+        "rating_number": 10,
+    }
+    value.update(overrides)
+    return value
+
+
+def candidate(parent_asin: str = "A", rank: int = 1, **metadata: object) -> Candidate:
+    return Candidate(
+        parent_asin=parent_asin,
+        product=product(**metadata),
+        bm25_rank=rank,
+        bm25_score=-10.0,
+    )
+
+
+class SignalExtractionTest(unittest.TestCase):
+    def test_query_coverage_rewards_terms_covered_across_fields(self) -> None:
+        config = ScoringConfig(field_weights={
+            "title": 1.0,
+            "categories": 0.9,
+            "features": 0.5,
+            "details": 0.4,
+            "description": 0.2,
+            "store": 0.1,
+        })
+        intent = RerankIntent(query="black waterproof hiking shoes")
+        item = candidate(
+            title="Black hiking shoes",
+            features=["Waterproof membrane"],
+        )
+
+        signals = extract_signals(intent, item, config)
+
+        self.assertAlmostEqual(signals.query_coverage, 0.875)
+        self.assertEqual(signals.matched_query_terms, ("black", "waterproof", "hiking", "shoes"))
+        self.assertEqual(signals.field_coverages["title"], 0.75)
+        self.assertEqual(signals.field_coverages["features"], 0.25)
+
+    def test_field_weight_configuration_changes_query_coverage(self) -> None:
+        intent = RerankIntent(query="columbia")
+        item = candidate(title="Columbia jacket")
+        high_title = ScoringConfig(field_weights={"title": 1.0})
+        low_title = ScoringConfig(field_weights={"title": 0.2})
+
+        high = extract_signals(intent, item, high_title)
+        low = extract_signals(intent, item, low_title)
+
+        self.assertEqual(high.query_coverage, 1.0)
+        self.assertEqual(low.query_coverage, 0.2)
+
+    def test_missing_price_is_neutral(self) -> None:
+        intent = intent_from_message("I need shoes under $100")
+
+        signals = extract_signals(intent, candidate(price=None), ScoringConfig())
+
+        self.assertEqual(signals.budget_compatible, 0.0)
+        self.assertEqual(signals.budget_violation, 0.0)
+        self.assertEqual(score_candidate(signals, ScoringConfig()).weighted_contributions["budget"], 0.0)
+
+    def test_known_budget_compatibility_is_positive(self) -> None:
+        config = ScoringConfig(budget_compatible_boost=0.2)
+        intent = intent_from_message("I need shoes under $100")
+
+        signals = extract_signals(intent, candidate(price=80.0), config)
+        score = score_candidate(signals, config)
+
+        self.assertEqual(signals.budget_compatible, 1.0)
+        self.assertEqual(signals.budget_violation, 0.0)
+        self.assertEqual(score.weighted_contributions["budget"], 0.2)
+
+    def test_known_budget_violation_is_negative(self) -> None:
+        config = ScoringConfig(budget_violation_penalty=0.3)
+        intent = intent_from_message("I need shoes under $100")
+
+        signals = extract_signals(intent, candidate(price=180.0), config)
+        score = score_candidate(signals, config)
+
+        self.assertEqual(signals.budget_compatible, 0.0)
+        self.assertEqual(signals.budget_violation, 1.0)
+        self.assertEqual(score.weighted_contributions["budget"], -0.3)
+
+    def test_negative_constraint_parser_is_conservative(self) -> None:
+        self.assertEqual(intent_from_message("Those options are not quite right yet").excluded_terms, ())
+        self.assertEqual(intent_from_message("I don't have a preference for color").excluded_terms, ())
+        self.assertEqual(intent_from_message("Ignore my earlier preference").excluded_terms, ())
+        self.assertEqual(intent_from_message("Avoid Nike").excluded_terms, ("nike",))
+        self.assertEqual(intent_from_message("Anything except black").excluded_terms, ("black",))
+
+    def test_negative_match_is_a_signal_not_a_filter(self) -> None:
+        config = ScoringConfig(negative_violation_penalty=0.25)
+        intent = intent_from_message("Avoid Nike running shoes")
+        nike = candidate("NIKE", 1, title="Nike running shoes", store="Nike")
+        other = candidate("OTHER", 2, title="Other running shoes")
+
+        ranked = rank_candidates(intent, [nike, other], config)
+
+        self.assertEqual(len(ranked), 2)
+        nike_result = next(item for item in ranked if item.candidate.parent_asin == "NIKE")
+        self.assertEqual(nike_result.signals.negative_violation, 1.0)
+        self.assertEqual(nike_result.weighted_contributions["negative_violation"], -0.25)
+
+    def test_query_coverage_ignores_evaluator_conversation_boilerplate(self) -> None:
+        override = intent_from_message(
+            "Actually, ignore my earlier preference. What I need is: Water Resistant."
+        )
+        generic = intent_from_message(
+            "Those options are not quite right yet. Ask me about one specific attribute."
+        )
+
+        override_signals = extract_signals(
+            override,
+            candidate(title="Water resistant watch"),
+            ScoringConfig(),
+        )
+        generic_signals = extract_signals(generic, candidate(), ScoringConfig())
+
+        self.assertEqual(override_signals.query_terms, ("water", "resistant"))
+        self.assertEqual(generic_signals.query_terms, ())
+
+
+class BaseScorerTest(unittest.TestCase):
+    def test_scoring_configuration_controls_every_contribution(self) -> None:
+        signals = CandidateSignals(
+            retrieval_rank_signal=0.5,
+            query_coverage=0.25,
+            field_coverages={},
+            query_terms=("shoe",),
+            matched_query_terms=("shoe",),
+            budget_compatible=1.0,
+            budget_violation=0.0,
+            negative_violation=1.0,
+            matched_exclusions=("leather",),
+        )
+        config = ScoringConfig(
+            retrieval_weight=0.7,
+            query_coverage_weight=0.4,
+            budget_compatible_boost=0.2,
+            budget_violation_penalty=0.3,
+            negative_violation_penalty=0.5,
+        )
+
+        result = score_candidate(signals, config)
+
+        self.assertIsInstance(result, BaseScore)
+        self.assertEqual(result.weighted_contributions, {
+            "retrieval": 0.35,
+            "query_coverage": 0.1,
+            "budget": 0.2,
+            "negative_violation": -0.5,
+        })
+        self.assertAlmostEqual(result.base_relevance_score, 0.15)
+
+
+class PolicyRerankerTest(unittest.TestCase):
+    def test_reranker_returns_the_complete_pool_with_all_ranks(self) -> None:
+        intent = RerankIntent(query="running shoes", intent_mode="uncertain")
+        candidates = [
+            candidate("B", 2, title="running shoes"),
+            candidate("A", 1, title="formal shoes"),
+            candidate("C", 3, title="running socks"),
+        ]
+
+        scored = score_candidates(intent, candidates, ScoringConfig())
+        ranked = rerank(intent, scored, ScoringConfig())
+
+        self.assertEqual(len(ranked), 3)
+        self.assertEqual(sorted(item.base_score_rank for item in ranked), [1, 2, 3])
+        self.assertEqual([item.final_rank for item in ranked], [1, 2, 3])
+        self.assertTrue(all(item.policy_adjustments == {"relevance_first": 0.0} for item in ranked))
+
+    def test_ties_are_deterministic_by_bm25_rank_then_parent_asin(self) -> None:
+        intent = RerankIntent(query="")
+        candidates = [candidate("C", 2), candidate("B", 1), candidate("A", 1)]
+
+        first = rank_candidates(intent, candidates, ScoringConfig())
+        second = rank_candidates(intent, list(reversed(candidates)), ScoringConfig())
+
+        expected = ["A", "B", "C"]
+        self.assertEqual([item.candidate.parent_asin for item in first], expected)
+        self.assertEqual([item.candidate.parent_asin for item in second], expected)
+
+    def test_candidates_and_product_metadata_are_not_mutated(self) -> None:
+        source = [candidate("A", 1, title="Black shoe", features=["waterproof"])]
+        before = copy.deepcopy(source)
+
+        rank_candidates(RerankIntent(query="black waterproof shoe"), source, ScoringConfig())
+
+        self.assertEqual(source, before)
+
+    def test_normalized_contract_rejects_ground_truth(self) -> None:
+        with self.assertRaises(TypeError):
+            RerankIntent(query="shoes", ground_truth="TARGET")  # type: ignore[call-arg]
+
+
+if __name__ == "__main__":
+    unittest.main()
