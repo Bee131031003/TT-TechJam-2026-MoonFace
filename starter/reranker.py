@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Mapping, Sequence
 
 
@@ -22,6 +23,15 @@ NEGATABLE_VALUES = {
     "wool", "spandex", "silk", "rayon", "fabric",
 }
 SEARCH_FIELDS = ("title", "categories", "features", "details", "description", "store")
+NEGATION_MARKERS = {"not", "no", "without", "non"}
+DETAIL_KEY_MARKERS = {
+    "brand": ("brand", "manufacturer"),
+    "color": ("color", "colour"),
+    "material": ("material", "fabric"),
+    "size": ("size", "dimension"),
+    "feature": ("feature", "capability"),
+    "use_case": ("use case", "use_case", "activity"),
+}
 
 AROUND_BUDGET_RE = re.compile(
     r"\b(?:around|about|approximately|roughly)\s*\$?\s*(\d+(?:\.\d+)?)",
@@ -168,6 +178,141 @@ def _tokens(value: object) -> set[str]:
     else:
         text = str(value)
     return {token.lower() for token in TOKEN_RE.findall(text)}
+
+
+class ConstraintState(str, Enum):
+    SATISFIED = "satisfied"
+    UNKNOWN = "unknown"
+    VIOLATED = "violated"
+
+
+def _text_values(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, Mapping):
+        return [str(item) for item in value.values() if item not in (None, "")]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value if item not in (None, "")]
+    return [] if value == "" else [str(value)]
+
+
+def _contains_positive_value(text: str, acceptable_value: str) -> bool:
+    haystack = [token.lower() for token in TOKEN_RE.findall(text)]
+    needle = [token.lower() for token in TOKEN_RE.findall(acceptable_value)]
+    if not needle:
+        return False
+    for start in range(len(haystack) - len(needle) + 1):
+        if haystack[start:start + len(needle)] != needle:
+            continue
+        marker_is_required = needle[0] in NEGATION_MARKERS
+        locally_negated = start > 0 and haystack[start - 1] in NEGATION_MARKERS
+        if marker_is_required or not locally_negated:
+            return True
+    return False
+
+
+def _matching_detail_values(
+    product: Mapping[str, object],
+    markers: Sequence[str],
+) -> list[str]:
+    details = product.get("details")
+    if not isinstance(details, Mapping):
+        return []
+    normalized_markers = tuple(marker.lower().replace("_", " ") for marker in markers)
+    return [
+        str(value)
+        for key, value in details.items()
+        if value not in (None, "")
+        and any(
+            marker in str(key).lower().replace("_", " ")
+            for marker in normalized_markers
+        )
+    ]
+
+
+def _constraint_evidence(
+    constraint_key: str,
+    candidate: Candidate,
+) -> tuple[list[str], list[str]]:
+    product = candidate.product
+    key = constraint_key.lower().replace("-", "_").strip()
+    if key == "brand":
+        primary = (
+            _text_values(product.get("store"))
+            + _matching_detail_values(product, DETAIL_KEY_MARKERS[key])
+        )
+        fallback_fields = ("title",)
+    elif key == "category":
+        primary = _text_values(product.get("categories"))
+        fallback_fields = ("title",)
+    elif key in DETAIL_KEY_MARKERS:
+        primary = _matching_detail_values(product, DETAIL_KEY_MARKERS[key])
+        fallback_fields = {
+            "color": ("title", "features"),
+            "material": ("features", "title"),
+            "size": ("title", "features"),
+            "feature": ("features", "description"),
+            "use_case": ("categories", "title", "features", "description"),
+        }[key]
+    else:
+        primary = _matching_detail_values(product, (key,))
+        fallback_fields = (
+            "title",
+            "categories",
+            "features",
+            "description",
+            "store",
+        )
+    fallback = [
+        text
+        for field_name in fallback_fields
+        for text in _text_values(product.get(field_name))
+    ]
+    return primary, fallback
+
+
+def evaluate_hard_constraint(
+    constraint_key: str,
+    acceptable_values: Sequence[str],
+    candidate: Candidate,
+) -> ConstraintState:
+    accepted = [str(value) for value in acceptable_values if str(value).strip()]
+    if not accepted:
+        return ConstraintState.UNKNOWN
+    primary, fallback = _constraint_evidence(constraint_key, candidate)
+    if primary:
+        return (
+            ConstraintState.SATISFIED
+            if any(
+                _contains_positive_value(text, value)
+                for text in primary
+                for value in accepted
+            )
+            else ConstraintState.VIOLATED
+        )
+    return (
+        ConstraintState.SATISFIED
+        if any(
+            _contains_positive_value(text, value)
+            for text in fallback
+            for value in accepted
+        )
+        else ConstraintState.UNKNOWN
+    )
+
+
+def _constraint_quality(
+    intent: RerankIntent,
+    candidate: Candidate,
+) -> tuple[int, int]:
+    states = [
+        evaluate_hard_constraint(key, values, candidate)
+        for key, values in intent.hard_constraints.items()
+    ]
+    return (
+        sum(state is ConstraintState.VIOLATED for state in states),
+        sum(state is ConstraintState.UNKNOWN for state in states),
+    )
 
 
 def _query_terms(intent: RerankIntent) -> tuple[str, ...]:

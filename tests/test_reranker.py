@@ -301,6 +301,105 @@ class BaseScorerTest(unittest.TestCase):
         self.assertAlmostEqual(result.base_relevance_score, 0.15)
 
 
+class HardConstraintTest(unittest.TestCase):
+    def test_tri_state_evaluator_contract_exists(self) -> None:
+        self.assertTrue(hasattr(reranker_module, "ConstraintState"))
+        self.assertTrue(hasattr(reranker_module, "evaluate_hard_constraint"))
+
+    def test_primary_attribute_evidence_has_three_states(self) -> None:
+        accepted = ("black", "navy")
+
+        self.assertEqual(
+            reranker_module.evaluate_hard_constraint(
+                "color",
+                accepted,
+                candidate(details={"Color": "Navy"}),
+            ),
+            reranker_module.ConstraintState.SATISFIED,
+        )
+        self.assertEqual(
+            reranker_module.evaluate_hard_constraint(
+                "color",
+                accepted,
+                candidate(details={}),
+            ),
+            reranker_module.ConstraintState.UNKNOWN,
+        )
+        self.assertEqual(
+            reranker_module.evaluate_hard_constraint(
+                "color",
+                accepted,
+                candidate(details={"Color": "Red"}),
+            ),
+            reranker_module.ConstraintState.VIOLATED,
+        )
+
+    def test_values_inside_one_constraint_are_or_alternatives(self) -> None:
+        result = reranker_module.evaluate_hard_constraint(
+            "color",
+            ("black", "navy"),
+            candidate(details={"Color": "Black"}),
+        )
+
+        self.assertEqual(result, reranker_module.ConstraintState.SATISFIED)
+
+    def test_separate_constraint_keys_are_cumulative(self) -> None:
+        self.assertTrue(hasattr(reranker_module, "_constraint_quality"))
+        intent = RerankIntent(
+            query="",
+            hard_constraints={
+                "color": ["black", "navy"],
+                "material": ["leather"],
+            },
+        )
+        item = candidate(details={"Color": "Black", "Material": "Polyester"})
+
+        self.assertEqual(reranker_module._constraint_quality(intent, item), (1, 0))
+
+    def test_attribute_matching_does_not_combine_unrelated_fields(self) -> None:
+        item = candidate(
+            title="Black climbing harness",
+            description=["Diamond pattern"],
+        )
+
+        self.assertEqual(
+            reranker_module.evaluate_hard_constraint(
+                "brand",
+                ("black diamond",),
+                item,
+            ),
+            reranker_module.ConstraintState.UNKNOWN,
+        )
+
+    def test_negated_fallback_does_not_prove_satisfaction(self) -> None:
+        self.assertEqual(
+            reranker_module.evaluate_hard_constraint(
+                "feature",
+                ("waterproof",),
+                candidate(features=["These shoes are not waterproof"]),
+            ),
+            reranker_module.ConstraintState.UNKNOWN,
+        )
+        self.assertEqual(
+            reranker_module.evaluate_hard_constraint(
+                "material",
+                ("leather",),
+                candidate(features=["Contains no leather"]),
+            ),
+            reranker_module.ConstraintState.UNKNOWN,
+        )
+
+    def test_primary_negation_is_a_reliable_non_match(self) -> None:
+        self.assertEqual(
+            reranker_module.evaluate_hard_constraint(
+                "material",
+                ("leather",),
+                candidate(details={"Material": "No leather"}),
+            ),
+            reranker_module.ConstraintState.VIOLATED,
+        )
+
+
 class PolicyRerankerTest(unittest.TestCase):
     def test_normalized_intent_uses_hard_constraints_only(self) -> None:
         parameters = inspect.signature(RerankIntent).parameters
