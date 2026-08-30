@@ -10,7 +10,9 @@ from starter.reranker import (
     BudgetConstraint,
     Candidate,
     CandidateSignals,
+    PolicyConfig,
     RerankIntent,
+    ScoredCandidate,
     ScoringConfig,
     extract_signals,
     intent_from_message,
@@ -43,6 +45,32 @@ def candidate(parent_asin: str = "A", rank: int = 1, **metadata: object) -> Cand
         product=product(**metadata),
         bm25_rank=rank,
         bm25_score=-10.0,
+    )
+
+
+def scored(
+    parent_asin: str,
+    score: float,
+    rank: int,
+    **metadata: object,
+) -> ScoredCandidate:
+    item = candidate(parent_asin, rank, **metadata)
+    signals = CandidateSignals(
+        retrieval_rank_signal=0.0,
+        query_coverage=0.0,
+        field_coverages={},
+        query_terms=(),
+        matched_query_terms=(),
+        budget_compatible=0.0,
+        budget_violation=0.0,
+        negative_violation=0.0,
+        matched_exclusions=(),
+    )
+    return ScoredCandidate(
+        candidate=item,
+        signals=signals,
+        weighted_contributions={},
+        base_relevance_score=score,
     )
 
 
@@ -428,6 +456,112 @@ class PolicyRerankerTest(unittest.TestCase):
             (0.40, 0.30, 0.20, 0.10),
         )
 
+    def test_large_outlier_compresses_remaining_scores_into_one_near_tie_band(self) -> None:
+        self.assertTrue(hasattr(reranker_module, "_policy_items"))
+        self.assertTrue(hasattr(reranker_module, "_relevance_bands"))
+        base_order = [
+            scored("OUTLIER", 10.0, 1),
+            scored("A", 1.02, 2),
+            scored("B", 1.01, 3),
+            scored("C", 1.00, 4),
+        ]
+
+        items, score_min, score_max = reranker_module._policy_items(
+            RerankIntent(query=""),
+            base_order,
+            PolicyConfig(),
+        )
+        bands = reranker_module._relevance_bands(items, 0.05)
+
+        self.assertEqual((score_min, score_max), (1.0, 10.0))
+        self.assertEqual([len(band) for band in bands], [1, 3])
+        self.assertAlmostEqual(items[1].normalized_relevance, 0.02 / 9.0)
+
+    def test_compressed_scores_expand_into_separate_normalized_bands(self) -> None:
+        self.assertTrue(hasattr(reranker_module, "_policy_items"))
+        self.assertTrue(hasattr(reranker_module, "_relevance_bands"))
+        base_order = [
+            scored("A", 1.000003, 1),
+            scored("B", 1.000002, 2),
+            scored("C", 1.000001, 3),
+            scored("D", 1.000000, 4),
+        ]
+
+        items, _, _ = reranker_module._policy_items(
+            RerankIntent(query=""),
+            base_order,
+            PolicyConfig(),
+        )
+        bands = reranker_module._relevance_bands(items, 0.05)
+
+        self.assertEqual([len(band) for band in bands], [1, 1, 1, 1])
+        self.assertAlmostEqual(items[1].normalized_relevance, 2.0 / 3.0)
+
+    def test_uncertain_and_boundary_preserve_exact_base_order(self) -> None:
+        items = [
+            scored("A", 1.00, 1),
+            scored("B", 0.99, 2),
+            scored("C", 0.50, 3),
+        ]
+
+        uncertain = rerank(RerankIntent(query="", intent_mode="uncertain"), items)
+        boundary = rerank(RerankIntent(query="", intent_mode="boundary"), items)
+
+        self.assertEqual([item.candidate.parent_asin for item in uncertain], ["A", "B", "C"])
+        self.assertEqual([item.candidate.parent_asin for item in boundary], ["A", "B", "C"])
+
+    def test_buying_promotes_better_constraint_quality_only_inside_band(self) -> None:
+        intent = RerankIntent(
+            query="",
+            intent_mode="buying",
+            hard_constraints={"color": ["black"]},
+        )
+        items = [
+            scored("RED", 1.00, 1, details={"Color": "Red"}),
+            scored("BLACK", 0.99, 2, details={"Color": "Black"}),
+            scored("LOW", 0.50, 3, details={"Color": "Black"}),
+        ]
+
+        ranked = rerank(
+            intent,
+            items,
+            policy_config=PolicyConfig(near_tie_threshold=0.05),
+        )
+
+        self.assertEqual([item.candidate.parent_asin for item in ranked], ["BLACK", "RED", "LOW"])
+        self.assertEqual(ranked[0].policy_adjustments["hard_constraint_violations"], 0.0)
+        self.assertEqual(ranked[1].policy_adjustments["hard_constraint_violations"], 1.0)
+
+    def test_buying_has_no_diversity_policy(self) -> None:
+        items = [
+            scored("DUPLICATE_A", 1.0, 1, title="same shoe"),
+            scored("DUPLICATE_B", 1.0, 2, title="same shoe"),
+            scored("DIVERSE", 1.0, 3, title="different sandal"),
+        ]
+
+        ranked = rerank(RerankIntent(query="", intent_mode="buying"), items)
+
+        self.assertEqual(
+            [item.candidate.parent_asin for item in ranked],
+            ["DUPLICATE_A", "DUPLICATE_B", "DIVERSE"],
+        )
+
+    def test_temporary_message_parser_does_not_create_listwise_constraints(self) -> None:
+        intent = intent_from_message("Avoid red shoes", intent_mode="buying")
+        items = [
+            scored("RED", 1.00, 1, details={"Color": "Red"}),
+            scored("BLACK", 0.99, 2, details={"Color": "Black"}),
+        ]
+
+        ranked = rerank(
+            intent,
+            items,
+            policy_config=PolicyConfig(near_tie_threshold=1.0),
+        )
+
+        self.assertEqual(intent.hard_constraints, {})
+        self.assertEqual([item.candidate.parent_asin for item in ranked], ["RED", "BLACK"])
+
     def test_nearer_around_budget_candidate_ranks_above_farther_candidate(self) -> None:
         intent = RerankIntent(
             query="",
@@ -454,7 +588,14 @@ class PolicyRerankerTest(unittest.TestCase):
         self.assertEqual(len(ranked), 3)
         self.assertEqual(sorted(item.base_score_rank for item in ranked), [1, 2, 3])
         self.assertEqual([item.final_rank for item in ranked], [1, 2, 3])
-        self.assertTrue(all(item.policy_adjustments == {"relevance_first": 0.0} for item in ranked))
+        self.assertTrue(all(
+            item.policy_adjustments.get("mmr_selection_utility") == 0.0
+            for item in ranked
+        ))
+        self.assertTrue(all(
+            item.final_score == item.base_relevance_score
+            for item in ranked
+        ))
 
     def test_ties_are_deterministic_by_bm25_rank_then_parent_asin(self) -> None:
         intent = RerankIntent(query="")

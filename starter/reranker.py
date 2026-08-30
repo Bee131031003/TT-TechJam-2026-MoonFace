@@ -153,6 +153,16 @@ class ScoredCandidate:
 
 
 @dataclass(frozen=True)
+class _PolicyCandidate:
+    scored: ScoredCandidate
+    base_rank: int
+    normalized_relevance: float
+    constraint_quality: tuple[int, int]
+    band_index: int = 0
+    band_size: int = 0
+
+
+@dataclass(frozen=True)
 class RankedCandidate:
     candidate: Candidate
     signals: CandidateSignals
@@ -512,13 +522,116 @@ def _retrieval_tie_rank(candidate: Candidate) -> tuple[int, int]:
     return candidate.bm25_rank or missing, candidate.dense_rank or missing
 
 
+def _effective_nonnegative(value: float) -> float:
+    return value if math.isfinite(value) and value > 0.0 else 0.0
+
+
+def _policy_items(
+    intent: RerankIntent,
+    base_order: list[ScoredCandidate],
+    policy_config: PolicyConfig,
+) -> tuple[list[_PolicyCandidate], float, float]:
+    pool_size = min(max(policy_config.rerank_pool_size, 0), len(base_order))
+    finite_scores = [
+        item.base_relevance_score
+        for item in base_order[:pool_size]
+        if math.isfinite(item.base_relevance_score)
+    ]
+    score_min = min(finite_scores, default=0.0)
+    score_max = max(finite_scores, default=0.0)
+    score_range = score_max - score_min
+
+    result: list[_PolicyCandidate] = []
+    for base_rank, item in enumerate(base_order, start=1):
+        if base_rank > pool_size or not math.isfinite(item.base_relevance_score):
+            normalized = 0.0
+        elif score_range == 0.0:
+            normalized = 1.0
+        else:
+            normalized = (item.base_relevance_score - score_min) / score_range
+        result.append(_PolicyCandidate(
+            scored=item,
+            base_rank=base_rank,
+            normalized_relevance=normalized,
+            constraint_quality=_constraint_quality(intent, item.candidate),
+        ))
+    return result, score_min, score_max
+
+
+def _relevance_bands(
+    items: list[_PolicyCandidate],
+    threshold: float,
+) -> list[list[_PolicyCandidate]]:
+    effective_threshold = _effective_nonnegative(threshold)
+    bands: list[list[_PolicyCandidate]] = []
+    for item in items:
+        if not bands or (
+            bands[-1][0].normalized_relevance - item.normalized_relevance
+            > effective_threshold
+        ):
+            bands.append([])
+        bands[-1].append(item)
+    return [
+        [
+            replace(item, band_index=index, band_size=len(band))
+            for item in band
+        ]
+        for index, band in enumerate(bands, start=1)
+    ]
+
+
+def _ranked_results(
+    ordered: list[_PolicyCandidate],
+    selection_metrics: Mapping[int, Mapping[str, float]],
+    score_min: float,
+    score_max: float,
+    band_count: int,
+    pool_size: int,
+) -> list[RankedCandidate]:
+    swap_count = sum(
+        final_rank != item.base_rank
+        for final_rank, item in enumerate(ordered[:pool_size], start=1)
+    )
+    results: list[RankedCandidate] = []
+    for final_rank, item in enumerate(ordered, start=1):
+        selected = selection_metrics.get(item.base_rank, {})
+        adjustments = {
+            "max_similarity_when_selected": selected.get("maximum_similarity", 0.0),
+            "redundancy_penalty_when_selected": selected.get("redundancy_penalty", 0.0),
+            "mmr_selection_utility": selected.get("selection_utility", 0.0),
+            "selected_at_step": float(final_rank),
+            "hard_constraint_violations": float(item.constraint_quality[0]),
+            "hard_constraint_unknowns": float(item.constraint_quality[1]),
+            "normalized_relevance": item.normalized_relevance,
+            "normalized_score_min": score_min,
+            "normalized_score_max": score_max,
+            "normalized_score_range": score_max - score_min,
+            "policy_band_index": float(item.band_index),
+            "policy_band_size": float(item.band_size),
+            "policy_band_count": float(band_count),
+            "policy_swap_count": float(swap_count),
+        }
+        scored_item = item.scored
+        results.append(RankedCandidate(
+            candidate=scored_item.candidate,
+            signals=scored_item.signals,
+            weighted_contributions=scored_item.weighted_contributions,
+            base_relevance_score=scored_item.base_relevance_score,
+            base_score_rank=item.base_rank,
+            policy_adjustments=adjustments,
+            final_score=scored_item.base_relevance_score,
+            final_rank=final_rank,
+        ))
+    return results
+
+
 def rerank(
     intent: RerankIntent,
     scored_candidates: list[ScoredCandidate],
     config: ScoringConfig = DEFAULT_CONFIG,
     policy_config: PolicyConfig = DEFAULT_POLICY_CONFIG,
 ) -> list[RankedCandidate]:
-    del config, policy_config  # Policy behavior is added in later TDD tasks.
+    del config
     base_order = sorted(
         scored_candidates,
         key=lambda item: (
@@ -527,30 +640,42 @@ def rerank(
             item.candidate.parent_asin,
         ),
     )
-    provisional = [
-        RankedCandidate(
-            candidate=item.candidate,
-            signals=item.signals,
-            weighted_contributions=item.weighted_contributions,
-            base_relevance_score=item.base_relevance_score,
-            base_score_rank=index,
-            policy_adjustments={"relevance_first": 0.0},
-            final_score=item.base_relevance_score,
-            final_rank=0,
-        )
-        for index, item in enumerate(base_order, start=1)
-    ]
-
-    # All V1 modes preserve relevance order. The explicit whole-list stage is
-    # the stable seam for future buying/browsing policies.
-    if intent.intent_mode not in {"buying", "browsing", "uncertain"}:
-        intent = replace(intent, intent_mode="uncertain")
-    del intent
-    final_order = sorted(
-        provisional,
-        key=lambda item: (-item.final_score, item.base_score_rank, item.candidate.parent_asin),
+    mode = (
+        intent.intent_mode
+        if intent.intent_mode in {"buying", "browsing", "uncertain"}
+        else "uncertain"
     )
-    return [replace(item, final_rank=index) for index, item in enumerate(final_order, start=1)]
+    items, score_min, score_max = _policy_items(intent, base_order, policy_config)
+    pool_size = min(max(policy_config.rerank_pool_size, 0), len(items))
+    pool, tail = items[:pool_size], items[pool_size:]
+
+    if mode == "buying":
+        bands = _relevance_bands(pool, policy_config.near_tie_threshold)
+        ordered = [
+            item
+            for band in bands
+            for item in sorted(
+                band,
+                key=lambda value: (
+                    value.constraint_quality,
+                    value.base_rank,
+                    value.scored.candidate.parent_asin,
+                ),
+            )
+        ] + tail
+        band_count = len(bands)
+    else:
+        ordered = items
+        band_count = 0
+
+    return _ranked_results(
+        ordered,
+        selection_metrics={},
+        score_min=score_min,
+        score_max=score_max,
+        band_count=band_count,
+        pool_size=pool_size,
+    )
 
 
 def rank_candidates(
