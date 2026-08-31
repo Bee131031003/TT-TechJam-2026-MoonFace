@@ -71,7 +71,7 @@ The implementation must preserve the requirements in `PROJECT_RULES.md`, especia
 `starter/retrieval.py` will contain a deep `HybridRetriever` module. Its external interface is:
 
 ```python
-HybridRetriever.retrieve(query: str, limit: int) -> list[RetrievalResult]
+HybridRetriever.retrieve(query: str, limit: int = 50) -> list[RetrievalResult]
 ```
 
 `RetrievalResult` is retrieval-owned evidence and must not depend on `starter.reranker.Candidate`:
@@ -110,7 +110,7 @@ RetrievalResult + catalog_by_asin[result.parent_asin] -> Candidate
 
 The adapter copies lexical and dense ranks/scores and the generic `retrieval_rank`. It does not reinterpret or rescore them. No generic contracts framework is introduced.
 
-The Agent stores the most recent `RetrievalResult` values only for offline diagnostics. They are never emitted as undeclared fields in the official response.
+The Agent does not persist `RetrievalResult` values as production diagnostic state. Retrieval results flow directly through the adapter into the reranker. Explicit offline diagnostic tooling may capture retrieval output when needed, but the production Agent gains no new persistent diagnostic state for this feature.
 
 ### Candidate compatibility field
 
@@ -142,13 +142,16 @@ Initial experimental configuration:
 ```text
 bm25_depth = 50
 dense_depth = 50
-union_size <= 100
-fusion_depth = 50
-reranker_input_size = 50
 rrf_k = 60
 ```
 
-These values are experimental configuration, not permanent project rules.
+The public cutoff is supplied through:
+
+```python
+HybridRetriever.retrieve(query, limit=50)
+```
+
+`limit` is the single authoritative cutoff for the ordered fused output. With the initial channel depths, the deduplicated union contains at most 100 products, retrieval returns at most 50 fused `RetrievalResult` values, and the reranker receives that returned list without a second input-size cutoff. These values are experimental configuration, not permanent project rules.
 
 ### Reciprocal Rank Fusion
 
@@ -292,8 +295,9 @@ Products are sorted by `parent_asin` before encoding. The builder verifies exact
 - similarity metric;
 - RRF-independent artifact build command;
 - Python and relevant package versions;
-- SHA-256 checksums for vector and ASIN files;
-- a paired alignment checksum over each encoded `(parent_asin, row-bytes)` pair.
+- independent SHA-256 checksums for vector and ASIN files.
+
+Do not add a paired `(parent_asin, row-bytes)` checksum in V1 unless implementation inspection demonstrates a concrete failure that deterministic ordering, same-sequence generation, exact ASIN-order validation, independent file checksums, and focused fake-encoder alignment tests do not catch.
 
 ### Runtime validation
 
@@ -303,7 +307,7 @@ Load vectors with `allow_pickle=False`, preferably memory-mapped read-only. Befo
 - current catalog checksum equals the recorded checksum;
 - vector shape, dtype, count, and dimension;
 - ASIN count, uniqueness, sorted order, and exact equality with current catalog IDs;
-- file and paired alignment checksums;
+- independent vector and ASIN file checksums;
 - no NaN, Inf, or zero vectors;
 - every row norm is within the recorded tolerance;
 - model/tokenizer identity and revision match the artifact;
@@ -358,13 +362,15 @@ Ground truth is used only after retrieval output exists and only inside offline 
 
 ## Test Strategy
 
+The normal unit suite uses tiny catalog fixtures and a deterministic fake encoder. It must remain fast, deterministic, offline, and independent of real model weights or network access. A separate focused integration/smoke test may load the locally cached pinned model to verify model-specific behavior; it is not part of every normal unit-test run and must never silently download the model.
+
 ### Correctness tests
 
 1. `product_text_v1` is deterministic across dictionary insertion orders, preserves list order, omits empty fields, and never repeats fields.
 2. The tokenizer audit records exact truncation behavior at the configured 512-token ceiling.
 3. Artifact building rejects duplicate/empty ASINs and non-finite or zero vectors.
-4. Artifact loading rejects wrong catalog hash, shape, dtype, dimension, count, model/tokenizer revision, text version, normalization policy, checksums, ASIN order, duplicate IDs, NaN, Inf, zero vectors, and misaligned rows.
-5. `encode_query`, `encode_document`, and `encode` equivalence is verified for the pinned model configuration.
+4. Artifact loading rejects wrong catalog hash, shape, dtype, dimension, count, model/tokenizer revision, text version, normalization policy, independent file checksums, ASIN order, duplicate IDs, NaN, Inf, and zero vectors. Focused fake-encoder tests prove that canonical ASIN IDs, product texts, and vector rows are generated from the same deterministic ordered product sequence.
+5. A separate real-model smoke test verifies `encode_query`, `encode_document`, and `encode` numerical equivalence for the pinned model configuration without making the normal unit suite load or download the model.
 6. Dense retrieval scores the whole catalog rather than a BM25 subset.
 7. RRF handles overlap, single-channel candidates, missing ranks, deduplication, and score/rank ties deterministically.
 8. The integration adapter maps retrieval evidence to the correct catalog product and `Candidate` fields.
