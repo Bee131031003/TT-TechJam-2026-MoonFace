@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from evaluator.local_evaluator import (
     MAX_TURNS,
@@ -138,6 +138,7 @@ def candidate_diagnostic(item: RankedCandidate) -> dict:
         "parent_asin": item.candidate.parent_asin,
         "title": item.candidate.product.get("title"),
         "price": item.candidate.product.get("price"),
+        "retrieval_rank": item.candidate.retrieval_rank,
         "original_bm25_rank": item.candidate.bm25_rank,
         "original_bm25_score": item.candidate.bm25_score,
         "dense_rank": item.candidate.dense_rank,
@@ -168,6 +169,7 @@ def collect_diagnostics(
     catalog_ids: set[str],
     categories: dict[str, list[str]],
     products: dict[str, dict],
+    retrieval_capture: Callable[[str, str], dict] | None = None,
 ) -> list[dict]:
     sessions: list[dict] = []
     for sample in samples:
@@ -187,24 +189,36 @@ def collect_diagnostics(
         turn_diagnostics: list[dict] = []
 
         for turn in range(1, MAX_TURNS + 1):
+            eligible = override_applied
+            retrieval_record = (
+                retrieval_capture(user_message, target)
+                if retrieval_capture is not None and eligible
+                else None
+            )
             response = agent.respond(session_id, user_message, turn, TOP_K)
             ranked = agent.ranking_diagnostics(session_id)
             target_item = next(
                 (item for item in ranked if item.candidate.parent_asin == target),
                 None,
             )
-            eligible = override_applied
-            turn_diagnostics.append({
+            turn_record = {
                 "turn": turn,
                 "eligible": eligible,
                 "user_message": user_message,
                 "target_in_candidate_pool": target_item is not None,
-                "target_rank_before": None if target_item is None else target_item.candidate.bm25_rank,
+                "target_rank_before": None if target_item is None else (
+                    target_item.candidate.retrieval_rank
+                    if target_item.candidate.retrieval_rank is not None
+                    else target_item.candidate.bm25_rank
+                ),
                 "target_rank_after_base_score": None if target_item is None else target_item.base_score_rank,
                 "target_rank_after_policy": None if target_item is None else target_item.final_rank,
                 "target_breakdown": None if target_item is None else candidate_diagnostic(target_item),
                 "top_final_candidate": None if not ranked else candidate_diagnostic(ranked[0]),
-            })
+            }
+            if retrieval_record is not None:
+                turn_record["retrieval"] = retrieval_record
+            turn_diagnostics.append(turn_record)
 
             returned = normalize_recommendations(response.get("recommendations"), catalog_ids)
             if eligible and target in returned:
