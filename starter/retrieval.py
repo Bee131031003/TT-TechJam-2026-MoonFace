@@ -6,6 +6,15 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
+from starter.dense_artifact import DenseArtifact, load_dense_artifact
+from starter.embedding import (
+    EXPECTED_MODEL_IDENTITY,
+    NORMALIZATION_TOLERANCE,
+    LocalSentenceEncoder,
+)
+
 
 TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 STOPWORDS = {
@@ -111,6 +120,112 @@ class BM25Retriever:
         ]
 
 
+class DenseRetriever:
+    def __init__(self, artifact: DenseArtifact, encoder: LocalSentenceEncoder) -> None:
+        self.artifact = artifact
+        self.encoder = encoder
+
+    def retrieve(self, query: str, limit: int) -> list[ChannelHit]:
+        if limit <= 0 or not query.strip():
+            return []
+        query_vector = np.asarray(self.encoder.encode_query(query))
+        expected_shape = (1, self.artifact.embeddings.shape[1])
+        if query_vector.shape != expected_shape:
+            raise ValueError(
+                f"query embedding shape expected {expected_shape}; actual {query_vector.shape}"
+            )
+        if not np.isfinite(query_vector).all():
+            raise ValueError("query embedding must contain only finite values")
+        norm = float(np.linalg.norm(query_vector[0]))
+        if not np.isclose(norm, 1.0, atol=NORMALIZATION_TOLERANCE, rtol=0.0):
+            raise ValueError(
+                "query embedding norm expected 1 within tolerance "
+                f"{NORMALIZATION_TOLERANCE}; actual {norm}"
+            )
+
+        scores = self.artifact.embeddings @ query_vector[0]
+        order = np.argsort(-scores, kind="stable")
+        return [
+            ChannelHit(
+                parent_asin=self.artifact.parent_asins[row_index],
+                rank=rank,
+                score=float(scores[row_index]),
+            )
+            for rank, row_index in enumerate(order[:limit], start=1)
+        ]
+
+
+def fuse_rrf(
+    bm25_hits: list[ChannelHit],
+    dense_hits: list[ChannelHit],
+    limit: int,
+    rrf_k: int,
+) -> list[RetrievalResult]:
+    if rrf_k < 0:
+        raise ValueError("rrf_k must be non-negative")
+    if limit <= 0:
+        return []
+
+    def best_hits_by_asin(hits: list[ChannelHit]) -> dict[str, ChannelHit]:
+        best_hits: dict[str, ChannelHit] = {}
+        for hit in hits:
+            current = best_hits.get(hit.parent_asin)
+            if current is None or hit.rank < current.rank:
+                best_hits[hit.parent_asin] = hit
+        return best_hits
+
+    bm25_by_asin = best_hits_by_asin(bm25_hits)
+    dense_by_asin = best_hits_by_asin(dense_hits)
+
+    ordered: list[
+        tuple[float, int, str, int | None, float | None, int | None, float | None]
+    ] = []
+    for parent_asin in bm25_by_asin.keys() | dense_by_asin.keys():
+        bm25_hit = bm25_by_asin.get(parent_asin)
+        dense_hit = dense_by_asin.get(parent_asin)
+        bm25_rank = bm25_hit.rank if bm25_hit is not None else None
+        dense_rank = dense_hit.rank if dense_hit is not None else None
+        rrf_score = sum(
+            1.0 / (rrf_k + rank)
+            for rank in (bm25_rank, dense_rank)
+            if rank is not None
+        )
+        best_rank = min(rank for rank in (bm25_rank, dense_rank) if rank is not None)
+        ordered.append(
+            (
+                rrf_score,
+                best_rank,
+                parent_asin,
+                bm25_rank,
+                bm25_hit.score if bm25_hit is not None else None,
+                dense_rank,
+                dense_hit.score if dense_hit is not None else None,
+            )
+        )
+
+    ordered.sort(key=lambda item: (-item[0], item[1], item[2]))
+    return [
+        RetrievalResult(
+            parent_asin=parent_asin,
+            retrieval_rank=retrieval_rank,
+            rrf_score=rrf_score,
+            bm25_rank=bm25_rank,
+            bm25_score=bm25_score,
+            dense_rank=dense_rank,
+            dense_score=dense_score,
+        )
+        for retrieval_rank, (
+            rrf_score,
+            _,
+            parent_asin,
+            bm25_rank,
+            bm25_score,
+            dense_rank,
+            dense_score,
+        ) in enumerate(ordered[:limit], start=1)
+    ]
+
+
 class HybridRetriever:
     def __init__(
         self,
@@ -131,19 +246,38 @@ class HybridRetriever:
         self.rrf_k = rrf_k
         self.catalog_by_asin = bm25.catalog_by_asin
 
+    @classmethod
+    def from_local_artifact(
+        cls,
+        catalog_path: str | Path,
+        artifact_dir: str | Path,
+        model_dir: str | Path,
+    ) -> HybridRetriever:
+        artifact = load_dense_artifact(
+            Path(catalog_path),
+            Path(artifact_dir),
+            EXPECTED_MODEL_IDENTITY,
+        )
+        encoder = LocalSentenceEncoder(Path(model_dir))
+        bm25 = BM25Retriever(catalog_path)
+        return cls(bm25, DenseRetriever(artifact, encoder))
+
     def retrieve(self, query: str, limit: int = 50) -> list[RetrievalResult]:
         if limit <= 0:
             return []
         bm25_hits = self.bm25.retrieve(query, self.bm25_depth)
-        return [
-            RetrievalResult(
-                parent_asin=hit.parent_asin,
-                retrieval_rank=hit.rank,
-                rrf_score=1 / (self.rrf_k + hit.rank),
-                bm25_rank=hit.rank,
-                bm25_score=hit.score,
-                dense_rank=None,
-                dense_score=None,
-            )
-            for hit in bm25_hits[:limit]
-        ]
+        if self.dense is None:
+            return [
+                RetrievalResult(
+                    parent_asin=hit.parent_asin,
+                    retrieval_rank=hit.rank,
+                    rrf_score=1 / (self.rrf_k + hit.rank),
+                    bm25_rank=hit.rank,
+                    bm25_score=hit.score,
+                    dense_rank=None,
+                    dense_score=None,
+                )
+                for hit in bm25_hits[:limit]
+            ]
+        dense_hits = self.dense.retrieve(query, self.dense_depth)
+        return fuse_rrf(bm25_hits, dense_hits, limit=limit, rrf_k=self.rrf_k)
