@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import tempfile
 import types
@@ -122,6 +123,18 @@ class LocalSentenceEncoderTest(unittest.TestCase):
 
 
 class DownloadEmbeddingModelTest(unittest.TestCase):
+    def test_direct_script_help_invocation_succeeds(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "scripts/download_embedding_model.py", "--help"],
+            cwd=Path(__file__).parents[1],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--output", result.stdout)
+
     def test_downloads_the_pinned_model_to_the_requested_output(self) -> None:
         from scripts.download_embedding_model import main
 
