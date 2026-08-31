@@ -34,17 +34,55 @@ Verify the downloaded file using the published `SHA256SUMS` file.
 
 ## Run the Starter
 
-Python 3.10 or later is recommended. The starter uses only the Python standard library.
+Python 3.10 or later is recommended. Hybrid retrieval uses the pinned dependencies
+in `requirements.txt` and a local copy of
+`sentence-transformers/multi-qa-MiniLM-L6-cos-v1` at revision
+`b207367332321f8e44f96e224ef15bc607f4dbf0`.
 
 ```bash
-python3 -m evaluator.local_evaluator
+python -m pip install -r requirements.txt
+python -m scripts.download_embedding_model
+python -m scripts.build_dense_artifact
+python -m unittest discover -s tests -v
+python -m unittest smoke_tests.test_real_embedding_model -v
+python -m evaluator.local_evaluator
+python -m scripts.retrieval_diagnostics --output retrieval_diagnostics.json
 ```
+
+Only the dependency installation and pinned-model download require network access.
+Artifact building, tests, evaluation, diagnostics, and production query encoding are
+local-only. The downloader writes the exact model revision and its identity manifest
+under `data/models/`; the artifact builder writes normalized `float32` vectors,
+ordered ASINs, and metadata under `data/embeddings/`. Both directories, evaluator
+results, and diagnostic JSON are generated local data excluded from Git.
+
+The artifact builder requires the verified 50,000-row `data/catalog.jsonl`. The
+evaluator and diagnostics additionally require `data/public_set.jsonl`. Run the
+commands from the repository root so these relative paths resolve consistently.
 
 Edit `starter/agent.py` to implement your system. Do not edit the evaluator or public labels when reporting your local score.
 The command writes per-session results and aggregate metrics to `results.json`.
 
 The included weak BM25 starter scores Hit Rate@10 `0.125`, MRR `0.068034`, and
 MTTC `9.81` on the released public set. See `docs/baseline_results.json`.
+
+### BM25-only rollback
+
+BM25-only mode is explicit and does not silently mask a missing or incompatible
+dense artifact:
+
+```python
+from starter.agent import Agent
+from starter.retrieval import BM25Retriever, HybridRetriever
+
+retriever = HybridRetriever(BM25Retriever(catalog_path), dense=None)
+agent = Agent(catalog_path, retriever=retriever)
+```
+
+In this mode, `retrieval_rank` equals `bm25_rank`, preserving the committed BM25
+candidate ordering and reranking behavior. Removing the ignored `data/models/` and
+`data/embeddings/` directories rolls back generated local assets independently of
+source history.
 
 ## Agent Interface
 
