@@ -74,6 +74,7 @@ class RerankIntent:
 class Candidate:
     parent_asin: str
     product: Mapping[str, object]
+    retrieval_rank: int | None = None
     bm25_rank: int | None = None
     bm25_score: float | None = None
     dense_rank: int | None = None
@@ -455,10 +456,13 @@ def extract_signals(
             matched_terms.append(term)
     query_coverage = 0.0 if not term_credits else sum(term_credits) / len(term_credits)
 
-    if candidate.bm25_rank is None or candidate.bm25_rank < 1:
+    retrieval_rank = candidate.retrieval_rank
+    if retrieval_rank is None:
+        retrieval_rank = candidate.bm25_rank
+    if retrieval_rank is None or retrieval_rank < 1:
         retrieval_signal = 0.0
     else:
-        retrieval_signal = 1.0 / math.log2(candidate.bm25_rank + 1)
+        retrieval_signal = 1.0 / math.log2(retrieval_rank + 1)
 
     candidate_tokens = set().union(*field_tokens.values())
     matched_exclusions = tuple(term for term in intent.excluded_terms if term in candidate_tokens)

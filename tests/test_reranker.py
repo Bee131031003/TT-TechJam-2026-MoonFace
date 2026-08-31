@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import math
 import unittest
 
 import starter.reranker as reranker_module
@@ -294,6 +295,32 @@ class SignalExtractionTest(unittest.TestCase):
 
         self.assertEqual(override_signals.query_terms, ("water", "resistant"))
         self.assertEqual(generic_signals.query_terms, ())
+
+    def test_retrieval_signal_prefers_fused_retrieval_rank(self) -> None:
+        item = Candidate(
+            parent_asin="A",
+            product=product(),
+            retrieval_rank=4,
+            bm25_rank=40,
+        )
+
+        signals = extract_signals(RerankIntent(query="shoe"), item, ScoringConfig())
+
+        self.assertAlmostEqual(signals.retrieval_rank_signal, 1.0 / math.log2(5))
+
+    def test_retrieval_signal_falls_back_to_bm25_rank(self) -> None:
+        item = Candidate(parent_asin="A", product=product(), bm25_rank=4)
+
+        signals = extract_signals(RerankIntent(query="shoe"), item, ScoringConfig())
+
+        self.assertAlmostEqual(signals.retrieval_rank_signal, 1.0 / math.log2(5))
+
+    def test_retrieval_signal_is_zero_when_all_retrieval_ranks_are_missing(self) -> None:
+        item = Candidate(parent_asin="A", product=product())
+
+        signals = extract_signals(RerankIntent(query="shoe"), item, ScoringConfig())
+
+        self.assertEqual(signals.retrieval_rank_signal, 0.0)
 
 
 class BaseScorerTest(unittest.TestCase):
