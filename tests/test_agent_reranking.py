@@ -75,6 +75,34 @@ class AgentRerankingIntegrationTest(unittest.TestCase):
         self.assertEqual(response["recommendations"], [])
         self.assertEqual(self.agent.ranking_diagnostics("session"), [])
 
+    def test_extracts_hard_constraints_and_exclusions_from_message(self) -> None:
+        from starter.agent import extract_conversation_intent
+
+        intent = extract_conversation_intent(
+            "I need black leather shoes under $100 and avoid Nike.",
+            {"category": None, "material": None, "color": None, "budget": None},
+        )
+
+        self.assertEqual(intent["hard_constraints"]["color"], ["black"])
+        self.assertEqual(intent["hard_constraints"]["material"], ["leather"])
+        self.assertEqual(intent["hard_constraints"]["budget"], 100.0)
+        self.assertEqual(intent["excluded"]["brand"], ["nike"])
+
+    def test_tracks_user_palette_and_boundary_preferences(self) -> None:
+        response = self.agent.respond(
+            "session",
+            "I don't care about color or size, but I prefer white sneakers.",
+            turn=1,
+            top_k=5,
+        )
+
+        state = response["conversation_state"]
+        self.assertEqual(state["hard_constraints"]["color"], [])
+        self.assertEqual(state["soft_preferences"]["color"], ["white"])
+        self.assertEqual(state["excluded"]["color"], [])
+        self.assertIn("color", state["state"])
+        self.assertIn("size", state["state"])
+
 
 if __name__ == "__main__":
     unittest.main()

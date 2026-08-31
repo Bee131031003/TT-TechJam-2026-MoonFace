@@ -21,4 +21,5 @@ tests/test_organizer_pipeline.py
 docs/superpowers/
 Documents_for_read/
 data/
+conversation_state/
 catalog_sample_pretty.json
