@@ -94,7 +94,6 @@ def _default_field_weights() -> dict[str, float]:
 
 @dataclass(frozen=True)
 class ScoringConfig:
-    candidate_pool_size: int = 50
     retrieval_weight: float = 0.55
     query_coverage_weight: float = 0.45
     budget_compatible_boost: float = 0.15

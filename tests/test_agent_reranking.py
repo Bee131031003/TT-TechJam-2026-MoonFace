@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from starter.agent import Agent
+from starter.retrieval import BM25Retriever, HybridRetriever
 from tests.test_retrieval import legacy_bm25
 
 
@@ -33,7 +34,10 @@ class AgentRerankingIntegrationTest(unittest.TestCase):
             "".join(json.dumps(row) + "\n" for row in rows),
             encoding="utf-8",
         )
-        self.agent = Agent(self.catalog_path)
+        self.agent = Agent(
+            self.catalog_path,
+            retriever=HybridRetriever(BM25Retriever(self.catalog_path), dense=None),
+        )
         self.agent.reset("session", {"summary": "prefers comfort"})
 
     def tearDown(self) -> None:
@@ -63,7 +67,13 @@ class AgentRerankingIntegrationTest(unittest.TestCase):
         self.assertGreaterEqual(first.bm25_rank or 0, 1)
 
     def test_candidate_adapter_preserves_all_legacy_bm25_hits_and_scores(self) -> None:
-        candidates = self.agent._retrieve_bm25_candidates("comfortable shoe", 50)
+        candidates = [
+            self.agent._candidate_from_retrieval(result)
+            for result in self.agent.retriever.retrieve(
+                "comfortable shoe",
+                limit=50,
+            )
+        ]
         expected = legacy_bm25(self.catalog_path, "comfortable shoe", 50)
 
         self.assertEqual(

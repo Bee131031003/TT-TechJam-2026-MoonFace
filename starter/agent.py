@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from starter.retrieval import BM25Retriever, HybridRetriever
+from starter.embedding import MODEL_CACHE_DIR
+from starter.retrieval import HybridRetriever, RetrievalResult
 from starter.reranker import (
     Candidate,
     RankedCandidate,
@@ -12,17 +13,25 @@ from starter.reranker import (
 )
 
 
+DEFAULT_ARTIFACT_DIR = Path("data/embeddings/multi-qa-minilm-l6-cos-v1-v1")
+
+
 class Agent:
-    """BM25 candidate retrieval followed by deterministic local reranking."""
+    """Hybrid candidate retrieval followed by deterministic local reranking."""
 
     def __init__(
         self,
         catalog_path: str | Path = "data/catalog.jsonl",
         scoring_config: ScoringConfig | None = None,
+        retriever: HybridRetriever | None = None,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.scoring_config = scoring_config or ScoringConfig()
-        self.retriever = HybridRetriever(BM25Retriever(self.catalog_path))
+        self.retriever = retriever or HybridRetriever.from_local_artifact(
+            catalog_path=self.catalog_path,
+            artifact_dir=DEFAULT_ARTIFACT_DIR,
+            model_dir=MODEL_CACHE_DIR,
+        )
         self.catalog_by_asin = self.retriever.catalog_by_asin
         self._sessions: dict[str, dict] = {}
         self._rankings: dict[str, list[RankedCandidate]] = {}
@@ -32,17 +41,16 @@ class Agent:
         self._sessions[session_id] = dict(user_profile)
         self._rankings.pop(session_id, None)
 
-    def _retrieve_bm25_candidates(self, user_message: str, limit: int) -> list[Candidate]:
-        results = self.retriever.retrieve(user_message, limit)
-        return [
-            Candidate(
-                parent_asin=result.parent_asin,
-                product=self.retriever.catalog_by_asin[result.parent_asin],
-                bm25_rank=result.bm25_rank,
-                bm25_score=result.bm25_score,
-            )
-            for result in results
-        ]
+    def _candidate_from_retrieval(self, result: RetrievalResult) -> Candidate:
+        return Candidate(
+            parent_asin=result.parent_asin,
+            product=self.catalog_by_asin[result.parent_asin],
+            retrieval_rank=result.retrieval_rank,
+            bm25_rank=result.bm25_rank,
+            bm25_score=result.bm25_score,
+            dense_rank=result.dense_rank,
+            dense_score=result.dense_score,
+        )
 
     def ranking_diagnostics(self, session_id: str) -> list[RankedCandidate]:
         """Return the complete most-recent ranking for offline inspection."""
@@ -57,9 +65,12 @@ class Agent:
     ) -> dict:
         if session_id not in self._sessions:
             raise RuntimeError("reset must be called before respond")
-        candidate_pool_size = max(top_k, self.scoring_config.candidate_pool_size)
-        candidates = self._retrieve_bm25_candidates(user_message, candidate_pool_size)
         intent = intent_from_message(user_message, self._sessions[session_id])
+        retrieval_results = self.retriever.retrieve(intent.query, limit=50)
+        candidates = [
+            self._candidate_from_retrieval(item)
+            for item in retrieval_results
+        ]
         ranked = rank_candidates(intent, candidates, self.scoring_config)
         self._rankings[session_id] = ranked
         recommendations = [
