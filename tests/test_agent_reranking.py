@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from starter.agent import Agent
+from tests.test_retrieval import legacy_bm25
 
 
 def catalog_product(index: int) -> dict:
@@ -36,7 +37,7 @@ class AgentRerankingIntegrationTest(unittest.TestCase):
         self.agent.reset("session", {"summary": "prefers comfort"})
 
     def tearDown(self) -> None:
-        self.agent.connection.close()
+        self.agent.retriever.bm25.connection.close()
         self.directory.cleanup()
 
     def test_agent_retrieves_fifty_candidates_but_returns_only_top_k(self) -> None:
@@ -60,6 +61,20 @@ class AgentRerankingIntegrationTest(unittest.TestCase):
         self.assertIsInstance(first.product["price"], float)
         self.assertIsNotNone(first.bm25_score)
         self.assertGreaterEqual(first.bm25_rank or 0, 1)
+
+    def test_candidate_adapter_preserves_all_legacy_bm25_hits_and_scores(self) -> None:
+        candidates = self.agent._retrieve_bm25_candidates("comfortable shoe", 50)
+        expected = legacy_bm25(self.catalog_path, "comfortable shoe", 50)
+
+        self.assertEqual(
+            [(candidate.parent_asin, candidate.bm25_rank) for candidate in candidates],
+            [(parent_asin, rank) for rank, (parent_asin, _) in enumerate(expected, start=1)],
+        )
+        self.assertEqual(len(candidates), 50)
+        self.assertEqual(
+            [candidate.bm25_score for candidate in candidates],
+            [score for _, score in expected],
+        )
 
     def test_top_k_does_not_reduce_internal_candidate_pool(self) -> None:
         response = self.agent.respond("session", "shoe", turn=1, top_k=3)

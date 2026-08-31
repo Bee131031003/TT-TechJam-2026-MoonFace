@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import json
-import re
-import sqlite3
 from pathlib import Path
 
+from starter.retrieval import BM25Retriever, HybridRetriever
 from starter.reranker import (
     Candidate,
     RankedCandidate,
@@ -12,32 +10,6 @@ from starter.reranker import (
     intent_from_message,
     rank_candidates,
 )
-
-
-TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
-STOPWORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
-    "i", "in", "is", "it", "me", "my", "of", "on", "or", "please", "some",
-    "that", "the", "this", "to", "want", "with", "would", "you", "looking",
-}
-
-
-def _text(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, dict):
-        return " ".join(f"{key} {item}" for key, item in value.items())
-    if isinstance(value, list):
-        return " ".join(str(item) for item in value)
-    return str(value)
-
-# Split the user message into words, remove one-character tokens and stopwords.
-def _terms(text: str) -> list[str]:
-    return [
-        token.lower()
-        for token in TOKEN_RE.findall(text)
-        if len(token) > 1 and token.lower() not in STOPWORDS
-    ]
 
 
 class Agent:
@@ -50,42 +22,10 @@ class Agent:
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.scoring_config = scoring_config or ScoringConfig()
-        self.connection = sqlite3.connect(":memory:")
-        self.catalog_by_asin: dict[str, dict] = {}
+        self.retriever = HybridRetriever(BM25Retriever(self.catalog_path))
+        self.catalog_by_asin = self.retriever.catalog_by_asin
         self._sessions: dict[str, dict] = {}
         self._rankings: dict[str, list[RankedCandidate]] = {}
-        self._build_index()
-
-    def _build_index(self) -> None:
-        cursor = self.connection.cursor()
-        cursor.execute(
-            "CREATE VIRTUAL TABLE products USING fts5("
-            "parent_asin UNINDEXED, title, categories, features, details, store, description, "
-            "tokenize='unicode61 remove_diacritics 2')"
-        )
-        batch: list[tuple[str, str, str, str, str, str, str]] = []
-        with self.catalog_path.open(encoding="utf-8") as handle:
-            for line in handle:
-                product = json.loads(line)
-                parent_asin = str(product["parent_asin"])
-                self.catalog_by_asin[parent_asin] = product
-                batch.append(
-                    (
-                        parent_asin,
-                        _text(product.get("title")),
-                        _text(product.get("categories")),
-                        _text(product.get("features")),
-                        _text(product.get("details")),
-                        _text(product.get("store")),
-                        _text(product.get("description")),
-                    )
-                )
-                if len(batch) >= 1000:
-                    cursor.executemany("INSERT INTO products VALUES (?, ?, ?, ?, ?, ?, ?)", batch)
-                    batch.clear()
-        if batch:
-            cursor.executemany("INSERT INTO products VALUES (?, ?, ?, ?, ?, ?, ?)", batch)
-        self.connection.commit()
 
     def reset(self, session_id: str, user_profile: dict) -> None:
         # The profile is anonymized and may be used for personalization.
@@ -93,26 +33,15 @@ class Agent:
         self._rankings.pop(session_id, None)
 
     def _retrieve_bm25_candidates(self, user_message: str, limit: int) -> list[Candidate]:
-        # dict.fromkeys removes duplicates while preserving the first 40 terms.
-        unique_terms = list(dict.fromkeys(_terms(user_message)))[:40]
-        expression = " OR ".join(f'"{term}"' for term in unique_terms)
-        if not expression:
-            return []
-        rows = self.connection.execute(
-            "SELECT parent_asin, "
-            "bm25(products, 0.0, 6.0, 4.0, 2.5, 2.5, 1.5, 1.0) AS bm25_score "
-            "FROM products WHERE products MATCH ? "
-            "ORDER BY bm25_score LIMIT ?",
-            (expression, limit),
-        ).fetchall()
+        results = self.retriever.retrieve(user_message, limit)
         return [
             Candidate(
-                parent_asin=str(parent_asin),
-                product=self.catalog_by_asin[str(parent_asin)],
-                bm25_rank=rank,
-                bm25_score=float(bm25_score),
+                parent_asin=result.parent_asin,
+                product=self.retriever.catalog_by_asin[result.parent_asin],
+                bm25_rank=result.bm25_rank,
+                bm25_score=result.bm25_score,
             )
-            for rank, (parent_asin, bm25_score) in enumerate(rows, start=1)
+            for result in results
         ]
 
     def ranking_diagnostics(self, session_id: str) -> list[RankedCandidate]:
