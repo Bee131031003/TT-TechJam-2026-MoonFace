@@ -128,7 +128,7 @@ class DenseRetriever:
     def retrieve(self, query: str, limit: int) -> list[ChannelHit]:
         if limit <= 0 or not query.strip():
             return []
-        query_vector = np.asarray(self.encoder.encode_query(query))
+        query_vector = np.asarray(self.encoder.encode_query(query), dtype=np.float32)
         expected_shape = (1, self.artifact.embeddings.shape[1])
         if query_vector.shape != expected_shape:
             raise ValueError(

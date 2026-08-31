@@ -112,14 +112,17 @@ class TrackingMatrix(np.ndarray):
     def __new__(cls, values: list[list[float]]) -> TrackingMatrix:
         instance = np.asarray(values, dtype=np.float32).view(cls)
         instance.multiplied_shapes: list[tuple[int, ...]] = []
+        instance.multiplied_dtypes: list[np.dtype] = []
         return instance
 
     def __array_finalize__(self, source: np.ndarray | None) -> None:
         if source is not None:
             self.multiplied_shapes = getattr(source, "multiplied_shapes", [])
+            self.multiplied_dtypes = getattr(source, "multiplied_dtypes", [])
 
     def __matmul__(self, other: np.ndarray) -> np.ndarray:
         self.multiplied_shapes.append(self.shape)
+        self.multiplied_dtypes.append(other.dtype)
         return np.ndarray.__matmul__(self, other)
 
 
@@ -284,6 +287,13 @@ class DenseRetrieverTest(unittest.TestCase):
 
         self.assertEqual(DenseRetriever(self.artifact, encoder).retrieve(" \t\n", limit=3), [])
         self.assertEqual(encoder.queries, [])
+
+    def test_casts_float64_query_to_float32_before_matrix_multiplication(self) -> None:
+        encoder = FakeQueryEncoder(np.asarray([[1.0, 0.0]], dtype=np.float64))
+
+        DenseRetriever(self.artifact, encoder).retrieve("semantic query", limit=3)
+
+        self.assertEqual(self.embeddings.multiplied_dtypes, [np.dtype(np.float32)])
 
     def test_rejects_non_unit_and_wrong_dimension_query_outputs(self) -> None:
         invalid_vectors = (
