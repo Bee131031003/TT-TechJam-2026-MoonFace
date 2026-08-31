@@ -41,6 +41,14 @@ class DenseArtifact:
     metadata: Mapping[str, Any]
 
 
+_MODEL_IDENTITY_FIELDS = (
+    "model_repository",
+    "model_revision",
+    "tokenizer_repository",
+    "tokenizer_revision",
+)
+
+
 def _immutable_metadata(value: Any) -> Any:
     if isinstance(value, dict):
         return MappingProxyType({key: _immutable_metadata(item) for key, item in value.items()})
@@ -247,12 +255,19 @@ def load_dense_artifact(
         raise ValueError(f"metadata.json is invalid JSON: {error}") from error
     if not isinstance(metadata, dict):
         raise ValueError("metadata.json expected an object")
+    if not isinstance(expected_model_identity, Mapping) or set(expected_model_identity) != set(
+        _MODEL_IDENTITY_FIELDS
+    ):
+        raise ValueError(
+            "expected_model_identity expected exactly "
+            f"{list(_MODEL_IDENTITY_FIELDS)!r}; actual {expected_model_identity!r}"
+        )
     schema_version = _required_integer(metadata, "artifact_schema_version")
     if schema_version != 1:
         raise ValueError(f"artifact_schema_version expected 1; actual {schema_version!r}")
     _require_metadata_value(metadata, "catalog_sha256", sha256_file(catalog_path))
-    for field, expected in expected_model_identity.items():
-        _require_metadata_value(metadata, field, expected)
+    for field in _MODEL_IDENTITY_FIELDS:
+        _require_metadata_value(metadata, field, expected_model_identity[field])
     _require_metadata_value(metadata, "product_text_version", PRODUCT_TEXT_VERSION)
     _require_metadata_value(metadata, "product_fields", list(PRODUCT_FIELDS))
     _require_metadata_value(metadata, "model_max_tokens", MODEL_MAX_TOKENS)

@@ -1,11 +1,16 @@
 import hashlib
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import patch
 
 import numpy as np
 
+import scripts.build_dense_artifact as dense_artifact_script
 from starter.embedding import (
     EXPECTED_MODEL_IDENTITY,
     MODEL_REPOSITORY,
@@ -14,7 +19,7 @@ from starter.embedding import (
     TOKENIZER_REVISION,
     product_text_v1,
 )
-from starter.dense_artifact import build_dense_artifact, load_dense_artifact
+from starter.dense_artifact import DenseArtifact, build_dense_artifact, load_dense_artifact
 
 
 class FakeEncoder:
@@ -220,6 +225,51 @@ class DenseArtifactTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             artifact.embeddings[0, 0] = 0.0
         del artifact
+
+    def test_load_requires_complete_expected_model_identity(self) -> None:
+        self._build()
+
+        for identity in ({}, {"model_repository": MODEL_REPOSITORY}):
+            with self.subTest(identity=identity):
+                with self.assertRaisesRegex(ValueError, "expected_model_identity"):
+                    load_dense_artifact(
+                        self.catalog_path,
+                        self.artifact_dir,
+                        identity,
+                        expected_dimension=4,
+                    )
+
+
+class BuildDenseArtifactCliTest(unittest.TestCase):
+    def test_successful_build_serializes_frozen_truncation_metadata(self) -> None:
+        embeddings = np.zeros((3, 4), dtype=np.float32)
+        artifact = DenseArtifact(
+            embeddings=embeddings,
+            parent_asins=("A-1", "B-2", "C-3"),
+            metadata=MappingProxyType(
+                {
+                    "truncation": MappingProxyType(
+                        {
+                            "count": 0,
+                            "affected_field_counts": MappingProxyType({"title": 0}),
+                        }
+                    )
+                }
+            ),
+        )
+        output = io.StringIO()
+        with (
+            patch.object(dense_artifact_script, "LocalSentenceEncoder", return_value=FakeEncoder()),
+            patch.object(dense_artifact_script, "build_dense_artifact", return_value=artifact),
+            redirect_stdout(output),
+        ):
+            dense_artifact_script.main(
+                ["--catalog", "tiny.jsonl", "--model-dir", "fake-model", "--output", "tiny-artifact"]
+            )
+
+        summary = json.loads(output.getvalue())
+        self.assertEqual(summary["vector_count"], 3)
+        self.assertEqual(summary["truncation"]["affected_field_counts"], {"title": 0})
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@ def main(arguments: list[str] | None = None) -> None:
                 "array_bytes": int(artifact.embeddings.nbytes),
             },
             sort_keys=True,
+            default=dict,
         )
     )
 
