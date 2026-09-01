@@ -382,6 +382,7 @@ class Agent:
         self._sessions: dict[str, dict] = {}
         self._conversation_states: dict[str, dict[str, object]] = {}
         self._last_intents: dict[str, dict[str, object]] = {}
+        self._message_history: dict[str, list[str]] = {}
         self._rankings: dict[str, list[RankedCandidate]] = {}
 
     def reset(self, session_id: str, user_profile: dict) -> None:
@@ -389,6 +390,7 @@ class Agent:
         self._sessions[session_id] = dict(user_profile)
         self._conversation_states[session_id] = _default_state()
         self._last_intents.pop(session_id, None)
+        self._message_history[session_id] = []
         self._rankings.pop(session_id, None)
 
     def _candidate_from_retrieval(self, result: RetrievalResult) -> Candidate:
@@ -431,11 +433,25 @@ class Agent:
         )
         self._conversation_states[session_id] = extracted_intent["conversation_state"]["state"]
         self._last_intents[session_id] = extracted_intent
+        mode = extracted_intent["conversation_state"]["mode"]
 
+        if turn == 1:
+            self._message_history[session_id] = [user_message]
+        elif mode == "intent_override":
+            category = self._conversation_states[session_id].get("category")
+            if category:
+                self._message_history[session_id] = [f"I'm looking for {category}. {user_message}"]
+            else:
+                self._message_history[session_id] = [user_message]
+        else:
+            self._message_history[session_id].append(user_message)
+
+        cumulative_query = " ".join(self._message_history[session_id])
         intent = intent_from_message(
-            user_message,
+            cumulative_query,
             self._sessions[session_id],
         )
+
         retrieval_results = self.retriever.retrieve(intent.query, limit=50)
         candidates = [
             self._candidate_from_retrieval(item)

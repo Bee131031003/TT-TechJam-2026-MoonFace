@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from starter.agent import Agent
+from starter.agent import Agent, extract_conversation_intent
 from starter.retrieval import BM25Retriever, HybridRetriever
 from tests.test_retrieval import legacy_bm25
 
@@ -93,18 +93,13 @@ class AgentRerankingIntegrationTest(unittest.TestCase):
         self.assertEqual(len(self.agent.ranking_diagnostics("session")), 50)
 
     def test_empty_retrieval_clears_diagnostics(self) -> None:
-        self.agent.respond("session", "shoe", turn=1, top_k=10)
-
-        response = self.agent.respond("session", "a and the", turn=2, top_k=10)
+        self.agent.reset("session_empty", {})
+        response = self.agent.respond("session_empty", "a and the", turn=1, top_k=10)
 
         self.assertEqual(response["recommendations"], [])
-        self.assertEqual(self.agent.ranking_diagnostics("session"), [])
-
-
+        self.assertEqual(self.agent.ranking_diagnostics("session_empty"), [])
 
     def test_extracts_hard_constraints_and_exclusions_from_message(self) -> None:
-        from starter.agent import extract_conversation_intent
-
         intent = extract_conversation_intent(
             "I need black leather shoes under $100 and avoid Nike.",
             {"category": None, "material": None, "color": None, "budget": None},
@@ -135,6 +130,52 @@ class AgentRerankingIntegrationTest(unittest.TestCase):
         self.assertEqual(state["excluded"]["color"], [])
         self.assertIn("color", state["state"])
         self.assertIn("size", state["state"])
+
+    def test_multi_turn_accumulation_preserves_cumulative_query_and_budget(self) -> None:
+        self.agent.respond("session", "I want running shoes", turn=1, top_k=5)
+        self.agent.respond("session", "preferably black", turn=2, top_k=5)
+        self.agent.respond("session", "under $100", turn=3, top_k=5)
+
+        state = self.agent.conversation_state("session")
+        self.assertEqual(state["category"], "shoes")
+        self.assertEqual(state["color"], "black")
+        self.assertEqual(state["budget"], 100.0)
+
+        intent = self.agent.last_intent("session")
+        self.assertIsNotNone(intent)
+        # Check cumulative query
+        self.assertIn("running", self.agent._message_history["session"][0])
+        self.assertIn("black", self.agent._message_history["session"][1])
+        self.assertIn("100", self.agent._message_history["session"][2])
+
+    def test_intent_override_replaces_obsolete_preference(self) -> None:
+        self.agent.respond("session", "I want black running shoes", turn=1, top_k=5)
+        state_t1 = self.agent.conversation_state("session")
+        self.assertEqual(state_t1["color"], "black")
+
+        self.agent.respond("session", "actually, ignore my earlier preference. instead, i want white sneakers", turn=2, top_k=5)
+        state_t2 = self.agent.conversation_state("session")
+        self.assertEqual(state_t2["color"], "white")
+
+        # Verify active message history no longer contains obsolete black
+        active_text = " ".join(self.agent._message_history["session"])
+        self.assertIn("white", active_text)
+        self.assertNotIn("black", active_text)
+
+    def test_session_isolation_preserves_independent_state(self) -> None:
+        self.agent.reset("session_a", {})
+        self.agent.reset("session_b", {})
+
+        self.agent.respond("session_a", "I want black boots", turn=1, top_k=5)
+        self.agent.respond("session_b", "I want red dresses", turn=1, top_k=5)
+
+        state_a = self.agent.conversation_state("session_a")
+        state_b = self.agent.conversation_state("session_b")
+
+        self.assertEqual(state_a["color"], "black")
+        self.assertEqual(state_b["color"], "red")
+        self.assertNotIn("red", " ".join(self.agent._message_history["session_a"]))
+        self.assertNotIn("black", " ".join(self.agent._message_history["session_b"]))
 
 
 if __name__ == "__main__":
