@@ -294,8 +294,29 @@ def load_dense_artifact(
     catalog_products = _load_products(catalog_path)
     catalog_asins = sorted(str(product["parent_asin"]) for product in catalog_products)
     if parent_asins != catalog_asins:
+        first_difference_index = next(
+            (
+                index
+                for index, (expected, actual) in enumerate(zip(catalog_asins, parent_asins))
+                if expected != actual
+            ),
+            min(len(catalog_asins), len(parent_asins)),
+        )
+        expected_asin = (
+            catalog_asins[first_difference_index]
+            if first_difference_index < len(catalog_asins)
+            else None
+        )
+        actual_asin = (
+            parent_asins[first_difference_index]
+            if first_difference_index < len(parent_asins)
+            else None
+        )
         raise ValueError(
-            f"parent_asins.json expected current catalog IDs {catalog_asins!r}; actual {parent_asins!r}"
+            "parent_asins.json does not match current catalog IDs: "
+            f"expected_count {len(catalog_asins)}; actual_count {len(parent_asins)}; "
+            f"first_difference_index {first_difference_index}; "
+            f"expected {expected_asin!r}; actual {actual_asin!r}"
         )
 
     embeddings = np.load(embeddings_path, mmap_mode="r", allow_pickle=False)

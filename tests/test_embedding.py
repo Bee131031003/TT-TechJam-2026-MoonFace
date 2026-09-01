@@ -40,6 +40,18 @@ class EmbeddingBoundaryTest(unittest.TestCase):
         self.assertEqual(product_text_v1(left), expected)
         self.assertEqual(product_text_v1(right), expected)
 
+    def test_product_text_v1_omits_empty_fields(self) -> None:
+        product = {
+            "title": "Trail Shoe",
+            "categories": ["", None, "   "],
+            "store": "   ",
+            "details": {"Color": ""},
+            "features": [],
+            "description": None,
+        }
+
+        self.assertEqual(product_text_v1(product), "title: Trail Shoe")
+
     def test_normalize_embeddings_returns_unit_float32_rows(self) -> None:
         result = normalize_embeddings(
             np.array([[3.0, 4.0], [0.0, 2.0]]), expected_rows=2

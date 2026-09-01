@@ -124,6 +124,42 @@ class DenseArtifactTest(unittest.TestCase):
         self.assertIn("parent_asins_sha256", metadata)
         self.assertFalse(any("row" in key and "sha" in key for key in metadata))
 
+    def test_records_tokenizer_exact_truncation_metadata(self) -> None:
+        self._write_catalog(
+            [
+                {
+                    "parent_asin": "A-1",
+                    "title": " ".join(["word"] * 510),
+                    "categories": ["Shoes"],
+                    "store": "Acme",
+                },
+                {"parent_asin": "B-2", "title": "second"},
+                {"parent_asin": "C-3", "title": "third"},
+            ]
+        )
+
+        self._build()
+
+        truncation = self._metadata()["truncation"]
+        self.assertEqual(truncation["count"], 1)
+        self.assertAlmostEqual(truncation["percentage"], 100.0 / 3.0)
+        self.assertEqual(truncation["p50"], 2.0)
+        self.assertAlmostEqual(truncation["p90"], 412.4)
+        self.assertAlmostEqual(truncation["p95"], 463.7)
+        self.assertAlmostEqual(truncation["p99"], 504.74)
+        self.assertEqual(truncation["maximum"], 515)
+        self.assertEqual(
+            truncation["affected_field_counts"],
+            {
+                "title": 0,
+                "categories": 1,
+                "store": 1,
+                "details": 0,
+                "features": 0,
+                "description": 0,
+            },
+        )
+
     def test_rejects_invalid_build_inputs(self) -> None:
         for products, message in (
             ([{**self.products[0], "parent_asin": ""}], "parent_asin"),
@@ -183,14 +219,34 @@ class DenseArtifactTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "parent_asins_sha256"):
             self._load()
 
+    def test_load_reports_first_asin_mismatch_without_dumping_id_lists(self) -> None:
+        self._build()
+        asin_path = self.artifact_dir / "parent_asins.json"
+        asin_path.write_text(json.dumps(["A-1", "B-2", "D-4"]), encoding="utf-8")
+        self._refresh_checksum("parent_asins.json")
+
+        with self.assertRaises(ValueError) as raised:
+            self._load()
+
+        self.assertEqual(
+            str(raised.exception),
+            "parent_asins.json does not match current catalog IDs: "
+            "expected_count 3; actual_count 3; first_difference_index 2; "
+            "expected 'C-3'; actual 'D-4'",
+        )
+
     def test_load_rejects_embedding_corruption_and_checksum(self) -> None:
         self._build()
         embeddings_path = self.artifact_dir / "embeddings.npy"
         cases = [
             (np.ones((3, 4), dtype=np.float64), "dtype"),
             (np.ones((3, 2, 2), dtype=np.float32), "two-dimensional"),
+            (np.ones((3, 5), dtype=np.float32), "embedding_dimension"),
+            (np.ones((2, 4), dtype=np.float32), "vector_count"),
             (np.full((3, 4), np.nan, dtype=np.float32), "finite"),
+            (np.full((3, 4), np.inf, dtype=np.float32), "finite"),
             (np.zeros((3, 4), dtype=np.float32), "zero"),
+            (np.full((3, 4), 0.6, dtype=np.float32), "norms"),
         ]
         for values, message in cases:
             with self.subTest(message=message):

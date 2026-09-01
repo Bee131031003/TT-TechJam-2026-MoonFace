@@ -33,8 +33,10 @@ def _flatten_text(value: object) -> list[str]:
     if isinstance(value, Mapping):
         parts: list[str] = []
         for key in sorted(value, key=str):
-            parts.extend(_flatten_text(key))
-            parts.extend(_flatten_text(value[key]))
+            rendered_value = _flatten_text(value[key])
+            if rendered_value:
+                parts.extend(_flatten_text(key))
+                parts.extend(rendered_value)
         return parts
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         parts: list[str] = []
